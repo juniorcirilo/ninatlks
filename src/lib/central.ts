@@ -76,6 +76,27 @@ export type CentralContact = {
   agent_names: string[] | null;
 };
 
+export type AgentOverviewItem = {
+  contact_id: string;
+  vendedor: string | null;
+  destino: string | null;
+  destino_tipo: "vendedor" | "substituto" | "central" | "none";
+  motivo: "desligado" | "sem_ramal" | "sem_cadastro" | "sem_vendedor" | null;
+  dias_sem_comprar: number | null;
+  campanha_estado: "pendente" | "transferido" | "encerrado";
+  campanha_detalhe: string;
+};
+
+export async function fetchAgentOverview(
+  accountId: string,
+  personaIds: string[],
+): Promise<AgentOverviewItem[]> {
+  if (!personaIds.length) return [];
+  return apiClient.get<AgentOverviewItem[]>(
+    `/accounts/${accountId}/contacts/agent-overview?personaIds=${personaIds.join(",")}`,
+  );
+}
+
 export type Company = {
   id: string;
   account_id: string;

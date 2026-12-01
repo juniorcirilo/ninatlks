@@ -14,9 +14,10 @@ export function SofiaPage() {
       title="Sofia"
       agentName="Sofia"
       matchesAgent={isSofia}
-      prefsKey="agent_sofia"
+      prefsKey="agent_sofia_comercial"
       allowTruncate={false}
       onlyListMembers
+      commercialColumns
     />
   );
 }

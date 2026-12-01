@@ -36,11 +36,15 @@ import {
 import { useAccount } from "@/lib/account-context";
 import {
   fetchCentralContacts,
+  fetchAgentOverview,
+  type AgentOverviewItem,
   timeAgoShort,
   OPERATIONAL_LABEL,
   type CentralContact,
   type OperationalStatus,
 } from "@/lib/central";
+import { fetchPersonas } from "@/lib/personas";
+import { Badge } from "@/components/ui/badge";
 import { fetchAgentSources, runAgentSource } from "@/lib/agent-sources";
 import { truncateAgentContacts } from "@/lib/agents/novos-clientes.functions";
 import { cn } from "@/lib/utils";
@@ -69,6 +73,11 @@ interface AgentContactsConfig {
    * deixando de fora quem ele importou no passado e já saiu da lista.
    */
   onlyListMembers?: boolean;
+  /**
+   * Troca "Empresa" e "Última atividade" por Vendedor/Destino, Inatividade e
+   * Status na campanha (visão comercial da Sofia).
+   */
+  commercialColumns?: boolean;
 }
 
 const LARISSA: AgentContactsConfig = {
@@ -87,6 +96,36 @@ const COLUMNS = [
   { key: "atividade", label: "Última atividade" },
 ];
 const DEFAULT_COLUMNS = COLUMNS.map((c) => c.key);
+
+const COMMERCIAL_COLUMNS = [
+  { key: "client_id", label: "Client ID" },
+  { key: "telefone", label: "Telefone" },
+  { key: "email", label: "Email" },
+  { key: "destino", label: "Vendedor / Destino" },
+  { key: "inatividade", label: "Inatividade" },
+  { key: "campanha", label: "Status na campanha" },
+];
+
+const MOTIVO_LABEL: Record<NonNullable<AgentOverviewItem["motivo"]>, string> = {
+  desligado: "vendedor desligado",
+  sem_ramal: "vendedor sem ramal",
+  sem_cadastro: "vendedor sem cadastro",
+  sem_vendedor: "sem vendedor no ERP",
+};
+
+const CAMPANHA_LABEL = {
+  pendente: { label: "Pendente", cls: "bg-amber-500/10 text-amber-600 dark:text-amber-300" },
+  transferido: { label: "Transferido", cls: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" },
+  encerrado: { label: "Encerrado", cls: "bg-zinc-500/10 text-zinc-600 dark:text-zinc-300" },
+} as const;
+
+function formatInatividade(dias: number | null): string {
+  if (dias == null) return "—";
+  if (dias < 60) return `${dias} dias`;
+  if (dias < 365) return `${Math.floor(dias / 30)} meses`;
+  const anos = Math.floor(dias / 365);
+  return `${anos} ${anos === 1 ? "ano" : "anos"}`;
+}
 
 export const Route = createFileRoute("/_authenticated/novos-clientes")({
   head: () => ({
@@ -112,11 +151,17 @@ export function AgentContactsPage({
   prefsKey,
   allowTruncate,
   onlyListMembers = false,
+  commercialColumns = false,
 }: AgentContactsConfig) {
+  const columnDefs = commercialColumns ? COMMERCIAL_COLUMNS : COLUMNS;
   const { accountId } = useAccount();
   const navigate = useNavigate();
   const fnTruncate = useServerFn(truncateAgentContacts);
-  const { prefs, update } = useTablePrefs(prefsKey, DEFAULT_COLUMNS);
+  const { prefs, update } = useTablePrefs(
+    prefsKey,
+    commercialColumns ? COMMERCIAL_COLUMNS.map((c) => c.key) : DEFAULT_COLUMNS,
+  );
+  const [overview, setOverview] = useState<Map<string, AgentOverviewItem>>(new Map());
 
   const [rows, setRows] = useState<CentralContact[]>([]);
   const [loading, setLoading] = useState(true);
@@ -160,6 +205,20 @@ export function AgentContactsPage({
     () => [...new Set(fromAgent.map((r) => r.source_agent_id).filter((x): x is string => !!x))],
     [fromAgent],
   );
+
+  useEffect(() => {
+    if (!commercialColumns || !accountId) return;
+    let cancelled = false;
+    fetchPersonas(accountId)
+      .then((ps) => fetchAgentOverview(accountId, ps.filter((p) => matchesAgent(p.name)).map((p) => p.id)))
+      .then((items) => {
+        if (!cancelled) setOverview(new Map(items.map((i) => [i.contact_id, i])));
+      })
+      .catch((e: any) => toast.error(e?.message ?? "Falha ao carregar vendedor/campanha"));
+    return () => {
+      cancelled = true;
+    };
+  }, [commercialColumns, accountId, matchesAgent, rows]);
 
   const statuses = useMemo(
     () => [...new Set(fromAgent.map((r) => r.operational_status).filter(Boolean))],
@@ -309,7 +368,7 @@ export function AgentContactsPage({
             />
           </div>
           <ColumnsFilterPopover
-            columns={COLUMNS}
+            columns={columnDefs}
             visible={prefs.columns}
             onToggle={(k) =>
               update({ columns: col(k) ? prefs.columns.filter((c) => c !== k) : [...prefs.columns, k] })
@@ -364,8 +423,13 @@ export function AgentContactsPage({
                   {col("client_id") && <TableHead>Client ID</TableHead>}
                   {col("telefone") && <TableHead>Telefone</TableHead>}
                   {col("email") && <TableHead>Email</TableHead>}
-                  {col("empresa") && <TableHead>Empresa</TableHead>}
-                  {col("atividade") && <TableHead className="text-right">Última atividade</TableHead>}
+                  {!commercialColumns && col("empresa") && <TableHead>Empresa</TableHead>}
+                  {!commercialColumns && col("atividade") && (
+                    <TableHead className="text-right">Última atividade</TableHead>
+                  )}
+                  {commercialColumns && col("destino") && <TableHead>Vendedor / Destino</TableHead>}
+                  {commercialColumns && col("inatividade") && <TableHead>Inatividade</TableHead>}
+                  {commercialColumns && col("campanha") && <TableHead>Status na campanha</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -407,12 +471,62 @@ export function AgentContactsPage({
                         )}
                       </TableCell>
                     )}
-                    {col("empresa") && (
+                    {commercialColumns && col("destino") && (
+                      <TableCell>
+                        {(() => {
+                          const o = overview.get(c.id);
+                          if (!o) return <span className="text-muted-foreground">—</span>;
+                          return (
+                            <div className="leading-tight">
+                              <div className="font-medium text-foreground">
+                                {o.destino ?? "Sem destino"}
+                              </div>
+                              {o.motivo && (
+                                <div className="text-xs text-muted-foreground">
+                                  {o.vendedor ? `${o.vendedor} — ` : ""}
+                                  {MOTIVO_LABEL[o.motivo]}
+                                </div>
+                              )}
+                              {o.destino_tipo === "substituto" && o.vendedor && (
+                                <div className="text-xs text-muted-foreground">
+                                  no lugar de {o.vendedor} (desligado)
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </TableCell>
+                    )}
+                    {commercialColumns && col("inatividade") && (
+                      <TableCell className="tabular-nums text-muted-foreground">
+                        {formatInatividade(overview.get(c.id)?.dias_sem_comprar ?? null)}
+                      </TableCell>
+                    )}
+                    {commercialColumns && col("campanha") && (
+                      <TableCell>
+                        {(() => {
+                          const o = overview.get(c.id);
+                          if (!o) return <span className="text-muted-foreground">—</span>;
+                          const m = CAMPANHA_LABEL[o.campanha_estado];
+                          return (
+                            <div className="leading-tight">
+                              <Badge variant="secondary" className={cn("text-[11px]", m.cls)}>
+                                {m.label}
+                              </Badge>
+                              <div className="mt-0.5 text-xs text-muted-foreground">
+                                {o.campanha_detalhe}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                      </TableCell>
+                    )}
+                    {!commercialColumns && col("empresa") && (
                       <TableCell className="text-muted-foreground">
                         {c.nome_fantasia ?? c.razao_social ?? "—"}
                       </TableCell>
                     )}
-                    {col("atividade") && (
+                    {!commercialColumns && col("atividade") && (
                       <TableCell className="text-right text-xs tabular-nums text-muted-foreground">
                         {timeAgoShort(c.last_activity_at)}
                       </TableCell>

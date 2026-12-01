@@ -153,6 +153,18 @@ export class ContactsController {
     return this.contactsService.fetchTagSuggestions(accountId);
   }
 
+  @Get('agent-overview')
+  agentOverview(
+    @Param('accountId') accountId: string,
+    @Query('personaIds') personaIds?: string,
+  ) {
+    const ids = (personaIds ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^[0-9a-f-]{36}$/i.test(s));
+    return this.contactsService.agentOverview(accountId, ids);
+  }
+
   @Get('productivity')
   productivity(@Param('accountId') accountId: string) {
     return this.contactsService.fetchProductivity(accountId);

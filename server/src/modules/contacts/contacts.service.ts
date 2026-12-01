@@ -8,6 +8,10 @@ import {
 import { randomUUID } from 'node:crypto';
 import { TenantTxHost } from '../../common/tenant-tx.host';
 import { toE164 } from '../voice/voice-guard.service';
+import {
+  loadRoutingReps,
+} from '../sales-reps/sales-reps.util';
+import { buildOverviewItem, type AgentOverviewItem } from './agent-overview.util';
 import { Contacts } from '../../database/entities/contacts/contacts.entity';
 import { ContactLists } from '../../database/entities/contacts/contact_lists.entity';
 import { ContactTags } from '../../database/entities/contacts/contact_tags.entity';
@@ -145,6 +149,78 @@ export class ContactsService {
        ORDER BY c.last_activity_at DESC NULLS LAST
        LIMIT ${CENTRAL_LIST_LIMIT}`,
       [accountId],
+    );
+  }
+
+  /**
+   * Vendedor/destino, dias sem comprar e estado na campanha dos contatos que
+   * estão hoje na lista 'agent:<id>' das personas informadas. Usa o mesmo
+   * roteamento do disparo (planCallTransfer), então a tela mostra para onde a
+   * ligação iria de verdade.
+   */
+  async agentOverview(
+    accountId: string,
+    personaIds: string[],
+  ): Promise<AgentOverviewItem[]> {
+    if (!personaIds.length) return [];
+    const keys = personaIds.map((id) => `agent:${id}`);
+    const [personas, members, reps] = await Promise.all([
+      this.tx.manager.query<{ id: string; name: string; config: Record<string, unknown> | null }[]>(
+        `SELECT id, name, config FROM public.agent_personas WHERE account_id = $1 AND id = ANY($2::uuid[])`,
+        [accountId, personaIds],
+      ),
+      this.tx.manager.query<
+        {
+          contact_id: string;
+          persona_id: string;
+          operational_status: string;
+          vars: Record<string, unknown> | null;
+          vendedor_nome_erp: string | null;
+        }[]
+      >(
+        `SELECT DISTINCT ON (c.id) c.id AS contact_id,
+                substring(cl.external_key from 7) AS persona_id,
+                c.operational_status,
+                public.contact_erp_variables(c.id) AS vars,
+                co.vendedor_nome_erp
+           FROM public.contact_lists cl
+           JOIN public.contact_list_members cm ON cm.list_id = cl.id
+           JOIN public.contacts c ON c.id = cm.contact_id
+           LEFT JOIN public.companies co ON co.id = c.company_id
+          WHERE cl.account_id = $1 AND cl.external_key = ANY($2::text[])
+            AND c.blocked = false
+          ORDER BY c.id`,
+        [accountId, keys],
+      ),
+      loadRoutingReps(this.tx.manager, accountId),
+    ]);
+    const campaigns = await this.tx.manager.query<{ contact_id: string; status: string }[]>(
+      `SELECT vcc.contact_id, vcc.status
+         FROM public.voice_campaign_contacts vcc
+         JOIN public.voice_campaigns vc ON vc.id = vcc.campaign_id
+        WHERE vcc.account_id = $1 AND vc.persona_id = ANY($2::uuid[])
+          AND vc.test_mode = false
+          AND vcc.contact_id = ANY($3::uuid[])
+        ORDER BY vcc.updated_at DESC`,
+      [accountId, personaIds, members.map((m) => m.contact_id)],
+    );
+    const byContact = new Map<string, string[]>();
+    for (const r of campaigns) {
+      const list = byContact.get(r.contact_id) ?? [];
+      list.push(r.status);
+      byContact.set(r.contact_id, list);
+    }
+    const personaById = new Map(personas.map((p) => [p.id, p]));
+    return members.map((m) =>
+      buildOverviewItem({
+        contactId: m.contact_id,
+        vars: m.vars ?? {},
+        fallbackVendedor: m.vendedor_nome_erp,
+        contactStatus: m.operational_status,
+        campaignStatuses: byContact.get(m.contact_id) ?? [],
+        reps,
+        persona: personaById.get(m.persona_id) ?? {},
+      }),
     );
   }
 
