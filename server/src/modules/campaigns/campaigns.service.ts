@@ -6,7 +6,12 @@ import {
   Scope,
 } from '@nestjs/common';
 import { TenantTxHost } from '../../common/tenant-tx.host';
-import { transferDepartamento } from '../sales-reps/sales-reps.util';
+import {
+  isCentralOnlyPersona,
+  loadRoutingReps,
+  planCallTransfer,
+  transferDepartamento,
+} from '../sales-reps/sales-reps.util';
 import { spokenAgentName } from '../voice/persona-desfechos.util';
 import { leadFirstName, tempoSemComprar } from '../voice/lead-vars.util';
 import { buildFollowupSystemPrompt } from '../jobs/processors/el-outbound-cron.util';
@@ -268,9 +273,19 @@ export class CampaignsService {
       campaignKind: camp.campaign_kind,
     });
 
+    // Mesmo filtro do disparo: a prévia não pode citar vendedor desligado.
+    const plan = planCallTransfer(
+      await loadRoutingReps(this.tx.manager, accountId),
+      (sample?.variables ?? {}) as Record<string, unknown>,
+      {
+        departamento,
+        centralOnly: departamento === 'COMERCIAL' && isCentralOnlyPersona(persona),
+      },
+    );
+
     const dynamicVariables: Record<string, string> = {
       ...Object.fromEntries(
-        Object.entries(sample?.variables ?? {}).map(([k, v]) => [k, String(v)]),
+        Object.entries(plan.variables).map(([k, v]) => [k, String(v)]),
       ),
       campaign_id: campaignId,
       call_purpose: camp.campaign_kind === 'cobranca' ? 'cobranca' : 'followup',

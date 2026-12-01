@@ -2,6 +2,8 @@ import { apiClient } from "@/lib/api-client";
 
 export type Departamento = "COMERCIAL" | "FINANCEIRO";
 
+export type DestinoRedirecionamento = "CENTRAL_COMERCIAL" | "VENDEDOR_SUBSTITUTO";
+
 export interface SalesRep {
   id: string;
   nome: string;
@@ -13,6 +15,10 @@ export interface SalesRep {
   departamento: Departamento;
   is_default: boolean;
   nome_falado: string | null;
+  /** Para onde vão as transferências quando `active` é false (desligado). */
+  destino_redirecionamento: DestinoRedirecionamento;
+  vendedor_substituto_id: string | null;
+  erp_funcionario_id: number | null;
 }
 
 export type PendenciaReason =
@@ -46,6 +52,26 @@ export interface SalesRepInput {
   isDefault?: boolean;
   /** Como a IA cita o destino (ex.: "nossa central de atendimento comercial"). */
   nomeFalado?: string | null;
+  destinoRedirecionamento?: DestinoRedirecionamento;
+  vendedorSubstitutoId?: string | null;
+  erpFuncionarioId?: number | null;
+}
+
+export interface ErpSalesRepInput {
+  erp_funcionario_id: number;
+  nome: string;
+  status_erp: string;
+}
+
+export interface ErpImportResult {
+  criados: number;
+  criados_desligados: number;
+  atualizados: number;
+  sem_alteracao: number;
+  desativados: string[];
+  mantidos_desligados: string[];
+  erros: { nome: string; error: string }[];
+  avisos: string[];
 }
 
 export interface BulkSalesRepsResult {
@@ -72,6 +98,42 @@ export const deleteSalesRep = (accountId: string, id: string) =>
 
 export const bulkSalesReps = (accountId: string, items: SalesRepInput[]) =>
   apiClient.post<BulkSalesRepsResult>(`${base(accountId)}/bulk`, { items });
+
+export const importErpSalesReps = (accountId: string, items: ErpSalesRepInput[]) =>
+  apiClient.post<ErpImportResult>(`${base(accountId)}/import`, { items });
+
+/**
+ * Carga do ERP: JSON (lista, ou objeto com `items`) com erp_funcionario_id, nome e
+ * status_erp, ou texto `código ; nome ; situação`. Lança se uma linha não tiver código.
+ */
+export function parseErpSalesReps(text: string): ErpSalesRepInput[] {
+  const raw = text.trim();
+  if (!raw) return [];
+  let rows: Record<string, unknown>[];
+  if (raw.startsWith("[") || raw.startsWith("{")) {
+    const data = JSON.parse(raw);
+    rows = Array.isArray(data) ? data : data.items;
+    if (!Array.isArray(rows)) throw new Error("O JSON precisa ser uma lista de vendedores");
+  } else {
+    rows = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((line) => line.split(/[;\t]/).map((c) => c.trim()))
+      // Cabeçalho: a primeira coluna não é um número.
+      .filter((cols, i) => !(i === 0 && !/^\d+$/.test(cols[0] ?? "")))
+      .map(([erp_funcionario_id, nome, status_erp]) => ({ erp_funcionario_id, nome, status_erp }));
+  }
+  return rows.map((r, i) => {
+    const id = Number(r.erp_funcionario_id);
+    const nome = String(r.nome ?? "").trim();
+    const status = String(r.status_erp ?? "").trim();
+    if (!Number.isInteger(id) || id <= 0 || !nome || !status) {
+      throw new Error(`Linha ${i + 1}: informe código do ERP, nome e situação`);
+    }
+    return { erp_funcionario_id: id, nome, status_erp: status };
+  });
+}
 
 /**
  * Importação em texto: uma linha por vendedor, colunas separadas por `;` ou tab:

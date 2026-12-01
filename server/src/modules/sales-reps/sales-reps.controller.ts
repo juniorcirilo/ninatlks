@@ -1,6 +1,10 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { AccountMemberGuard } from '../../common/guards/account-member.guard';
-import { BulkSalesRepsDto, UpsertSalesRepDto } from './dto/sales-rep.dto';
+import {
+  BulkSalesRepsDto,
+  ImportErpSalesRepsDto,
+  UpsertSalesRepDto,
+} from './dto/sales-rep.dto';
 import { SalesRepsService } from './sales-reps.service';
 
 @UseGuards(AccountMemberGuard)
@@ -28,6 +32,15 @@ export class SalesRepsController {
   @Post('bulk')
   bulk(@Param('accountId') accountId: string, @Body() dto: BulkSalesRepsDto) {
     return this.service.bulk(accountId, dto);
+  }
+
+  /**
+   * Sincronização com o ERP: { items: [{ erp_funcionario_id, nome, status_erp }] }.
+   * Pode desligar, nunca reativa; não mexe em telefone nem em redirecionamento.
+   */
+  @Post('import')
+  importFromErp(@Param('accountId') accountId: string, @Body() dto: ImportErpSalesRepsDto) {
+    return this.service.importFromErp(accountId, dto);
   }
 
   @Patch(':id')

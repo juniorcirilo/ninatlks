@@ -2,7 +2,11 @@ import {
   normalizeE164,
   isCentralOnlyPersona,
   recordSalesRepPendencia,
-  resolveTransferDestination,
+  buildRedirectPromptBlock,
+  hideAllVendors,
+  loadRoutingReps,
+  planCallTransfer,
+  type TransferDestination,
   transferDepartamento,
   type Departamento,
 } from '../../sales-reps/sales-reps.util';
@@ -579,7 +583,7 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
 
   /**
    * Destino de transferência da ligação, segregado por departamento (ver
-   * `resolveTransferDestination`): COMERCIAL → vendedor do lead → atendente padrão comercial
+   * `routeTransfer`): COMERCIAL → vendedor do lead (ou substituto, se desligado) → atendente padrão comercial
    * → número da campanha/persona (legado); FINANCEIRO → SEMPRE o atendente padrão financeiro,
    * sem fallback (cobrança nunca vai para vendedor). Pendências registradas para o time
    * cadastrar. Nunca lança: falha aqui não pode impedir a ligação.
@@ -592,32 +596,35 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
     phone: string | null;
     atendenteNome: string | null;
     vendedorNome: string | null;
+    /** Variáveis da ligação já sem referências a vendedor desligado. */
+    variables: Record<string, unknown>;
+    targetSalesRepId: string | null;
+    redirect: TransferDestination['redirect'];
   }> {
     try {
       const centralOnly = departamento === 'COMERCIAL' && isCentralOnlyPersona(persona);
       const vars = (row.variables ?? {}) as Record<string, unknown>;
-      // `vendedor_responsavel` (carteira/lista, editável pelo time) vence `vendedor_nome`
-      // (vendedor da cotação no ERP): um contato pode ter as duas chaves com valores
-      // diferentes, e a edição deliberada na lista é a intenção do operador.
-      let leadVendedor = ['vendedor_responsavel', 'vendedor_nome', 'vendedor']
-        .map((k) => vars[k])
-        .find((v) => typeof v === 'string' && v.trim() !== '') as string | undefined;
-      if (!leadVendedor && !centralOnly && row.contact_id && departamento === 'COMERCIAL') {
+      const hasVendorVariable = ['vendedor_responsavel', 'vendedor_nome', 'vendedor'].some(
+        (k) => typeof vars[k] === 'string' && (vars[k] as string).trim() !== '',
+      );
+      let companyVendedor: string | null = null;
+      if (!hasVendorVariable && !centralOnly && row.contact_id && departamento === 'COMERCIAL') {
         const co = await this.dataSource.query<{ vendedor_nome_erp: string | null }[]>(
           `SELECT co.vendedor_nome_erp FROM contacts c
              JOIN companies co ON co.id = c.company_id
             WHERE c.id = $1 LIMIT 1`,
           [row.contact_id],
         );
-        leadVendedor = co[0]?.vendedor_nome_erp ?? undefined;
+        companyVendedor = co[0]?.vendedor_nome_erp ?? null;
       }
 
-      const dest = await resolveTransferDestination(this.dataSource, {
-        accountId: row.account_id,
+      const reps = await loadRoutingReps(this.dataSource, row.account_id);
+      const plan = planCallTransfer(reps, vars, {
         departamento,
         centralOnly,
-        vendedorNome: leadVendedor,
+        fallbackVendedor: companyVendedor,
       });
+      const { dest, leadVendedor } = plan;
 
       let phone = dest.phone;
       let atendenteNome = dest.atendenteNome;
@@ -666,15 +673,23 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
       return {
         phone,
         atendenteNome,
-        // centralOnly: não expõe o vendedor do lead como {{vendedor_nome}} — a IA
-        // sempre fala "central comercial", nunca o nome de quem perdeu a venda.
-        vendedorNome: centralOnly ? null : dest.vendedorNome ?? leadVendedor ?? null,
+        vendedorNome: plan.vendedorNome,
+        variables: plan.variables,
+        targetSalesRepId: dest.targetSalesRepId,
+        redirect: dest.redirect,
       };
     } catch (err) {
       this.logger.error(
         `resolveTransferTarget falhou campaign=${row.campaign_id}: ${(err as Error).message}`,
       );
-      return { phone: null, atendenteNome: null, vendedorNome: null };
+      return {
+        phone: null,
+        atendenteNome: null,
+        vendedorNome: null,
+        variables: hideAllVendors((row.variables ?? {}) as Record<string, unknown>),
+        targetSalesRepId: null,
+        redirect: null,
+      };
     }
   }
 
@@ -780,6 +795,16 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
         JSON.stringify({
           transfer_phone: transfer.phone,
           transfer_atendente_nome: transfer.atendenteNome,
+          transfer_target_sales_rep_id: transfer.targetSalesRepId,
+          ...(transfer.redirect
+            ? {
+                transfer_redirect: {
+                  motivo: 'vendedor_desligado',
+                  original_sales_rep_id: transfer.redirect.originalSalesRepId,
+                  target_sales_rep_id: transfer.redirect.targetSalesRepId,
+                },
+              }
+            : {}),
           lead_name: row.contact_name,
           company_name: row.company_display_name,
         }),
@@ -788,7 +813,7 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
 
     const dynamicVariables: Record<string, string> = {
       ...Object.fromEntries(
-        Object.entries(row.variables ?? {}).map(([k, v]) => [k, String(v)]),
+        Object.entries(transfer.variables).map(([k, v]) => [k, String(v)]),
       ),
       campaign_id: row.campaign_id,
       campaign_contact_id: row.id,
@@ -835,7 +860,10 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
             row.account_id,
             row.campaign_campaign_kind ?? 'sdr',
           );
-    const systemPrompt = `${buildFollowupSystemPrompt(persona.system_prompt, departamento)}${outcomesBlock}`;
+    const redirectBlock = transfer.redirect
+      ? buildRedirectPromptBlock(transfer.atendenteNome ?? 'nossa equipe comercial')
+      : '';
+    const systemPrompt = `${buildFollowupSystemPrompt(persona.system_prompt, departamento)}${outcomesBlock}${redirectBlock}`;
 
     const el = await callElevenLabsOutbound({
       elKey,

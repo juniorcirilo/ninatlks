@@ -3,11 +3,14 @@ import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
+  IsDefined,
   IsEmail,
   IsIn,
+  IsInt,
   IsOptional,
   IsString,
   IsUUID,
+  Min,
   MinLength,
   ValidateNested,
 } from 'class-validator';
@@ -36,9 +39,26 @@ export class UpsertSalesRepDto {
   @IsUUID()
   userId?: string | null;
 
+  /** false = desligado/demitido. Omitido em edição = mantém. */
   @IsOptional()
   @IsBoolean()
   active?: boolean;
+
+  /** Para onde vão as transferências de um vendedor desligado. Omitido = mantém. */
+  @IsOptional()
+  @IsIn(['CENTRAL_COMERCIAL', 'VENDEDOR_SUBSTITUTO'])
+  destinoRedirecionamento?: 'CENTRAL_COMERCIAL' | 'VENDEDOR_SUBSTITUTO';
+
+  /** Obrigatório com destino VENDEDOR_SUBSTITUTO. */
+  @IsOptional()
+  @IsUUID()
+  vendedorSubstitutoId?: string | null;
+
+  /** Código do funcionário no ERP. null apaga; omitido mantém. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  erpFuncionarioId?: number | null;
 
   /** COMERCIAL (default) ou FINANCEIRO — cobrança só transborda para FINANCEIRO. */
   @IsOptional()
@@ -54,6 +74,28 @@ export class UpsertSalesRepDto {
   @IsOptional()
   @IsString()
   nomeFalado?: string | null;
+}
+
+export class ErpSalesRepDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  erp_funcionario_id!: number;
+
+  @IsString()
+  nome!: string;
+
+  /** "ATIVO", "INATIVO", "DEMITIDO", "DESLIGADO", true/false, 1/0… */
+  @IsDefined()
+  status_erp!: unknown;
+}
+
+export class ImportErpSalesRepsDto {
+  @IsArray()
+  @ArrayMaxSize(1000)
+  @ValidateNested({ each: true })
+  @Type(() => ErpSalesRepDto)
+  items!: ErpSalesRepDto[];
 }
 
 export class BulkSalesRepsDto {

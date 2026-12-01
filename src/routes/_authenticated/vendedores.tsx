@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { cn } from "@/lib/utils";
 import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -42,11 +43,15 @@ import {
   bulkSalesReps,
   createSalesRep,
   deleteSalesRep,
+  importErpSalesReps,
   listSalesRepPendencias,
   listSalesReps,
+  parseErpSalesReps,
   parseSalesRepsText,
   updateSalesRep,
   type Departamento,
+  type DestinoRedirecionamento,
+  type ErpImportResult,
   type PendenciaReason,
   type SalesRep,
   type SalesRepPendencia,
@@ -56,6 +61,32 @@ const DEPARTAMENTO_LABEL: Record<Departamento, string> = {
   COMERCIAL: "Comercial",
   FINANCEIRO: "Financeiro",
 };
+
+type Filtro = "todos" | "ativos" | "desligados" | "sem_ramal";
+
+const FILTROS: { id: Filtro; label: string; match: (r: SalesRep) => boolean }[] = [
+  { id: "todos", label: "Todos", match: () => true },
+  { id: "ativos", label: "Ativos", match: (r) => r.active },
+  { id: "desligados", label: "Desligados", match: (r) => !r.active },
+  // Desligado não precisa de ramal: a ligação dele vai para outro destino.
+  { id: "sem_ramal", label: "Sem Ramal", match: (r) => r.active && !r.phone_e164 },
+];
+
+/** Para onde a ligação de um desligado vai de fato (mesma regra do backend). */
+function destinoDoDesligado(r: SalesRep, reps: SalesRep[]) {
+  if (r.destino_redirecionamento !== "VENDEDOR_SUBSTITUTO") {
+    return { label: "Central Comercial", problema: null };
+  }
+  const sub = reps.find((s) => s.id === r.vendedor_substituto_id);
+  if (sub?.active && sub.phone_e164 && sub.departamento === "COMERCIAL") {
+    return { label: sub.nome, problema: null };
+  }
+  const motivo = !sub ? "não encontrado" : !sub.active ? "desligado" : "sem ramal";
+  return {
+    label: "Central Comercial",
+    problema: `Substituto ${sub?.nome ?? ""} ${motivo}`.replace(/\s+/g, " "),
+  };
+}
 
 export const Route = createFileRoute("/_authenticated/vendedores")({
   head: () => ({
@@ -101,6 +132,9 @@ interface FormState {
   departamento: Departamento;
   isDefault: boolean;
   nomeFalado: string;
+  destino: DestinoRedirecionamento;
+  substitutoId: string;
+  erpId: string;
 }
 
 const emptyForm: FormState = {
@@ -113,6 +147,9 @@ const emptyForm: FormState = {
   departamento: "COMERCIAL",
   isDefault: false,
   nomeFalado: "",
+  destino: "CENTRAL_COMERCIAL",
+  substitutoId: "",
+  erpId: "",
 };
 
 function VendedoresPage() {
@@ -128,6 +165,11 @@ function VendedoresPage() {
   const [importing, setImporting] = useState(false);
   const [importText, setImportText] = useState("");
   const [importBusy, setImportBusy] = useState(false);
+  const [importMode, setImportMode] = useState<"erp" | "planilha">("erp");
+  const [importResult, setImportResult] = useState<ErpImportResult | null>(null);
+
+  const [filtro, setFiltro] = useState<Filtro>("todos");
+  const visiveis = reps.filter(FILTROS.find((f) => f.id === filtro)!.match);
 
   const load = useCallback(async () => {
     if (!accountId) return;
@@ -158,6 +200,9 @@ function VendedoresPage() {
       departamento: r.departamento,
       isDefault: r.is_default,
       nomeFalado: r.nome_falado ?? "",
+      destino: r.destino_redirecionamento,
+      substitutoId: r.vendedor_substituto_id ?? "",
+      erpId: r.erp_funcionario_id?.toString() ?? "",
     };
   }
 
@@ -170,7 +215,7 @@ function VendedoresPage() {
     if (p.reason === "sem_atendente_padrao") {
       // Sem vendedor_key específico — ou marca um cadastro existente do
       // departamento como padrão, ou abre um novo já configurado como tal.
-      const existingInDept = reps.find((r) => r.departamento === p.departamento);
+      const existingInDept = reps.find((r) => r.departamento === p.departamento && r.active);
       setForm(
         existingInDept
           ? { ...emptyForm, ...formFromRep(existingInDept), isDefault: true }
@@ -199,6 +244,16 @@ function VendedoresPage() {
       toast.error("Atendente padrão precisa de telefone");
       return;
     }
+    const redireciona =
+      !form.active && form.departamento === "COMERCIAL" && form.destino === "VENDEDOR_SUBSTITUTO";
+    if (redireciona && !form.substitutoId) {
+      toast.error("Escolha o vendedor substituto");
+      return;
+    }
+    if (form.erpId.trim() && !/^[1-9]\d*$/.test(form.erpId.trim())) {
+      toast.error("O código no ERP deve ser um número");
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
@@ -210,6 +265,11 @@ function VendedoresPage() {
         departamento: form.departamento,
         isDefault: form.isDefault,
         nomeFalado: form.nomeFalado.trim() || null,
+        destinoRedirecionamento: redireciona
+          ? ("VENDEDOR_SUBSTITUTO" as const)
+          : ("CENTRAL_COMERCIAL" as const),
+        vendedorSubstitutoId: redireciona ? form.substitutoId : null,
+        erpFuncionarioId: form.erpId.trim() ? Number(form.erpId.trim()) : null,
       };
       if (form.id) await updateSalesRep(accountId, form.id, payload);
       else await createSalesRep(accountId, payload);
@@ -235,8 +295,25 @@ function VendedoresPage() {
     }
   }
 
+  async function handleImportErp() {
+    if (!accountId) return;
+    setImportBusy(true);
+    try {
+      const items = parseErpSalesReps(importText);
+      if (items.length === 0) throw new Error("Cole a lista de vendedores do ERP");
+      setImportResult(await importErpSalesReps(accountId, items));
+      setImportText("");
+      load();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Falha na importação");
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
   async function handleImport() {
     if (!accountId) return;
+    if (importMode === "erp") return handleImportErp();
     const items = parseSalesRepsText(importText);
     if (items.length === 0) {
       toast.error("Nenhuma linha válida. Formato: nome ; telefone ; email ; aliases (separados por |)");
@@ -272,7 +349,14 @@ function VendedoresPage() {
         description="Telefone de cada vendedor para a IA transferir a ligação ao responsável do lead. Sem cadastro, a ligação cai no número central da campanha."
         actions={
           <>
-            <Button variant="outline" size="sm" onClick={() => setImporting(true)}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setImportResult(null);
+                setImporting(true);
+              }}
+            >
               <Upload className="mr-2 h-4 w-4" /> Importar
             </Button>
             <Button size="sm" onClick={() => setForm(emptyForm)}>
@@ -375,55 +459,80 @@ function VendedoresPage() {
                 action={<Button onClick={() => setForm(emptyForm)}>Novo vendedor</Button>}
               />
             ) : (
-              <div className="glass overflow-hidden rounded-xl">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Nome</TableHead>
-                      <TableHead>Departamento</TableHead>
-                      <TableHead>Telefone</TableHead>
-                      <TableHead>E-mail</TableHead>
-                      <TableHead>Grafias do ERP</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead />
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {reps.map((r) => (
-                      <TableRow key={r.id}>
-                        <TableCell className="font-medium">{r.nome}</TableCell>
-                        <TableCell>
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant="outline">{DEPARTAMENTO_LABEL[r.departamento]}</Badge>
-                            {r.is_default && <Badge>Padrão</Badge>}
-                          </div>
-                        </TableCell>
-                        <TableCell className="tabular-nums">
-                          {r.phone_e164 ? (
-                            fmtPhone(r.phone_e164)
-                          ) : (
-                            <Badge variant="outline" className="text-amber-600">Sem telefone</Badge>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-muted-foreground">{r.email ?? "—"}</TableCell>
-                        <TableCell className="max-w-[260px] truncate text-muted-foreground">
-                          {r.aliases.join(", ") || "—"}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={r.active ? "default" : "secondary"}>{r.active ? "Ativo" : "Inativo"}</Badge>
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <Button size="icon" variant="ghost" onClick={() => openFromRep(r)} aria-label="Editar">
-                            <Pencil className="h-4 w-4" />
-                          </Button>
-                          <Button size="icon" variant="ghost" onClick={() => setToDelete(r)} aria-label="Remover">
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
-                        </TableCell>
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-2">
+                  {FILTROS.map((f) => (
+                    <Button
+                      key={f.id}
+                      size="sm"
+                      variant={filtro === f.id ? "default" : "outline"}
+                      aria-pressed={filtro === f.id}
+                      onClick={() => setFiltro(f.id)}
+                    >
+                      {f.label}
+                      <span className="ml-1.5 tabular-nums opacity-70">
+                        {reps.filter(f.match).length}
+                      </span>
+                    </Button>
+                  ))}
+                </div>
+                <div className="glass overflow-hidden rounded-xl">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Nome</TableHead>
+                        <TableHead>Departamento</TableHead>
+                        <TableHead>Telefone</TableHead>
+                        <TableHead>E-mail</TableHead>
+                        <TableHead>Grafias do ERP</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead />
                       </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {visiveis.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
+                            Nenhum vendedor neste filtro.
+                          </TableCell>
+                        </TableRow>
+                      )}
+                      {visiveis.map((r) => (
+                        <TableRow key={r.id} className={cn(!r.active && "opacity-75")}>
+                          <TableCell className="font-medium">{r.nome}</TableCell>
+                          <TableCell>
+                            <div className="flex items-center gap-1.5">
+                              <Badge variant="outline">{DEPARTAMENTO_LABEL[r.departamento]}</Badge>
+                              {r.is_default && <Badge>Padrão</Badge>}
+                            </div>
+                          </TableCell>
+                          <TableCell className="tabular-nums">
+                            {r.phone_e164 ? (
+                              fmtPhone(r.phone_e164)
+                            ) : (
+                              <Badge variant="outline" className="text-amber-600">Sem telefone</Badge>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-muted-foreground">{r.email ?? "—"}</TableCell>
+                          <TableCell className="max-w-[260px] truncate text-muted-foreground">
+                            {r.aliases.join(", ") || "—"}
+                          </TableCell>
+                          <TableCell>
+                            <StatusBadge rep={r} reps={reps} />
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <Button size="icon" variant="ghost" onClick={() => openFromRep(r)} aria-label="Editar">
+                              <Pencil className="h-4 w-4" />
+                            </Button>
+                            <Button size="icon" variant="ghost" onClick={() => setToDelete(r)} aria-label="Remover">
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
               </div>
             )}
           </TabsContent>
@@ -431,7 +540,7 @@ function VendedoresPage() {
       </div>
 
       <Dialog open={!!form} onOpenChange={(o) => !o && setForm(null)}>
-        <DialogContent>
+        <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{form?.id ? "Editar vendedor" : "Novo vendedor"}</DialogTitle>
             <DialogDescription>
@@ -487,13 +596,93 @@ function VendedoresPage() {
                   onChange={(e) => setForm({ ...form, nomeFalado: e.target.value })}
                 />
               </div>
-              <div className="flex items-center gap-2">
-                <Switch checked={form.active} onCheckedChange={(v) => setForm({ ...form, active: v })} />
-                <Label>Ativo</Label>
+              <div className="space-y-1.5">
+                <Label>Código no ERP (opcional)</Label>
+                <Input
+                  inputMode="numeric"
+                  value={form.erpId}
+                  onChange={(e) => setForm({ ...form, erpId: e.target.value })}
+                />
               </div>
+              <div className="space-y-1.5">
+                <Label>Status</Label>
+                <Select
+                  value={form.active ? "ativo" : "desligado"}
+                  onValueChange={(v) =>
+                    setForm({
+                      ...form,
+                      active: v === "ativo",
+                      isDefault: v === "ativo" && form.isDefault,
+                    })
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="ativo">Ativo</SelectItem>
+                    <SelectItem value="desligado">Desligado / Demitido</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              {!form.active && form.departamento === "COMERCIAL" && (
+                <div className="space-y-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3">
+                  <div className="space-y-1.5">
+                    <Label>Regra de redirecionamento</Label>
+                    <Select
+                      value={form.destino}
+                      onValueChange={(v) =>
+                        setForm({ ...form, destino: v as DestinoRedirecionamento })
+                      }
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="CENTRAL_COMERCIAL">
+                          Encaminhar para Central Comercial (padrão)
+                        </SelectItem>
+                        <SelectItem value="VENDEDOR_SUBSTITUTO">
+                          Encaminhar para outro vendedor
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {form.destino === "VENDEDOR_SUBSTITUTO" && (
+                    <div className="space-y-1.5">
+                      <Label>Vendedor substituto</Label>
+                      <Select
+                        value={form.substitutoId}
+                        onValueChange={(v) => setForm({ ...form, substitutoId: v })}
+                      >
+                        <SelectTrigger>
+                          <SelectValue placeholder="Escolha um vendedor ativo" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {reps
+                            .filter(
+                              (r) => r.active && r.departamento === "COMERCIAL" && r.id !== form.id,
+                            )
+                            .map((r) => (
+                              <SelectItem key={r.id} value={r.id}>
+                                {r.nome}
+                                {!r.phone_e164 && " (sem ramal: vai para a central)"}
+                              </SelectItem>
+                            ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                  <p className="text-xs text-muted-foreground">
+                    A IA não cita mais este nome nas ligações. Se o substituto ficar indisponível, a
+                    ligação vai para a Central Comercial.
+                  </p>
+                </div>
+              )}
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2">
                   <Switch
+                    disabled={!form.active}
                     checked={form.isDefault}
                     onCheckedChange={(v) => setForm({ ...form, isDefault: v })}
                   />
@@ -519,20 +708,49 @@ function VendedoresPage() {
       </Dialog>
 
       <Dialog open={importing} onOpenChange={setImporting}>
-        <DialogContent>
+        <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Importar vendedores</DialogTitle>
             <DialogDescription>
-              Uma linha por vendedor: <code>nome ; telefone ; email ; aliases</code> (aliases separados por{" "}
-              <code>|</code>). Quem já existe (mesmo nome) é atualizado.
+              {importMode === "erp" ? (
+                <>
+                  Uma linha por vendedor: <code>código ; nome ; situação</code> (ATIVO, INATIVO ou
+                  DEMITIDO), ou o JSON com <code>erp_funcionario_id</code>, <code>nome</code> e{" "}
+                  <code>status_erp</code>. Pode desligar vendedores, nunca reativa, e não altera
+                  ramal nem redirecionamento.
+                </>
+              ) : (
+                <>
+                  Uma linha por vendedor: <code>nome ; telefone ; email ; aliases</code> (aliases
+                  separados por <code>|</code>). Quem já existe (mesmo nome) é atualizado; coluna
+                  vazia não apaga o que está cadastrado.
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
+          <Tabs
+            value={importMode}
+            onValueChange={(v) => {
+              setImportMode(v as "erp" | "planilha");
+              setImportResult(null);
+            }}
+          >
+            <TabsList>
+              <TabsTrigger value="erp">Lista do ERP</TabsTrigger>
+              <TabsTrigger value="planilha">Ramais e contatos</TabsTrigger>
+            </TabsList>
+          </Tabs>
           <Textarea
             rows={8}
-            placeholder={"Soraya Caponi ; (41) 3512-0657 ; comercial01@ubva.com.br ; SORAYA CAPONI|Soraya"}
+            placeholder={
+              importMode === "erp"
+                ? "101 ; SORAYA CAPONI UEHARA ; ATIVO\n102 ; NOME DO VENDEDOR ; DEMITIDO"
+                : "Soraya Caponi ; (41) 3512-0657 ; comercial01@ubva.com.br ; SORAYA CAPONI|Soraya"
+            }
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
           />
+          {importResult && <ImportSummary result={importResult} />}
           <DialogFooter>
             <Button variant="outline" onClick={() => setImporting(false)}>
               Cancelar
@@ -558,6 +776,48 @@ function VendedoresPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+    </div>
+  );
+}
+
+function StatusBadge({ rep, reps }: { rep: SalesRep; reps: SalesRep[] }) {
+  if (rep.active) return <Badge>Ativo</Badge>;
+  // Cobrança não tem redirecionamento: sempre vai para o padrão do financeiro.
+  if (rep.departamento !== "COMERCIAL") return <Badge variant="destructive">Desligado</Badge>;
+  const destino = destinoDoDesligado(rep, reps);
+  return (
+    <div className="space-y-1">
+      <Badge variant="destructive" className="whitespace-nowrap">
+        Desligado → {destino.label}
+      </Badge>
+      {destino.problema && <p className="text-[11px] text-amber-600">{destino.problema}</p>}
+    </div>
+  );
+}
+
+function ImportSummary({ result }: { result: ErpImportResult }) {
+  const listas = [
+    { titulo: "Desligados nesta carga", itens: result.desativados },
+    { titulo: "Continuam desligados no uTalks", itens: result.mantidos_desligados },
+    { titulo: "Conferir", itens: result.avisos },
+    { titulo: "Não importados", itens: result.erros.map((e) => `${e.nome}: ${e.error}`) },
+  ].filter((l) => l.itens.length > 0);
+  return (
+    <div role="status" className="space-y-2 rounded-lg border p-3 text-sm">
+      <p>
+        {result.criados} criados ({result.criados_desligados} já desligados), {result.atualizados}{" "}
+        atualizados, {result.sem_alteracao} sem alteração.
+      </p>
+      {listas.map((l) => (
+        <div key={l.titulo}>
+          <p className="font-medium">{l.titulo}</p>
+          <ul className="list-disc pl-5 text-muted-foreground">
+            {l.itens.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      ))}
     </div>
   );
 }

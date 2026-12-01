@@ -166,6 +166,13 @@ const OUTCOME_CATEGORY_DB_MAP: Record<OutcomeCategory, string> = {
  * (no user session — the caller is the ElevenLabs platform, authenticated by
  * shared secret via AgentToolsAuthGuard).
  */
+/** Gravado em voice_calls.metadata.transfer_redirect pelo disparador. */
+interface TransferRedirectMeta {
+  motivo: 'vendedor_desligado';
+  original_sales_rep_id: string;
+  target_sales_rep_id: string | null;
+}
+
 @Injectable()
 export class AgentToolsService {
   private readonly logger = new Logger(AgentToolsService.name);
@@ -1241,9 +1248,9 @@ export class AgentToolsService {
     if (!conversationId) return fail('conversation_id required', 400);
 
     const rows = await this.dataSource.query<
-      { id: string; metadata: Record<string, unknown> | null }[]
+      { id: string; account_id: string; metadata: Record<string, unknown> | null }[]
     >(
-      `SELECT id, metadata FROM voice_calls WHERE source_id = $1 LIMIT 1`,
+      `SELECT id, account_id, metadata FROM voice_calls WHERE source_id = $1 LIMIT 1`,
       [conversationId],
     );
     const call = rows[0];
@@ -1286,19 +1293,80 @@ export class AgentToolsService {
       [call.id, transferTarget, escalationReason],
     );
 
+    const redirect = call.metadata?.transfer_redirect as TransferRedirectMeta | undefined;
+    const targetName =
+      (call.metadata?.transfer_atendente_nome as string | null | undefined) ||
+      'nossa equipe comercial';
+
     this.logger.log(
-      `registrarTransferencia call=${call.id} target=${transferTarget ?? 'desconhecido'} reason=${escalationReason}`,
+      `registrarTransferencia call=${call.id} target=${transferTarget ?? 'desconhecido'} reason=${escalationReason}` +
+        (redirect
+          ? ` redirecionado vendedor_desligado ${redirect.original_sales_rep_id} -> ${redirect.target_sales_rep_id ?? 'número da campanha'}`
+          : ''),
     );
+    await this.recordCallTransfer(call, {
+      redirect,
+      targetPhone: transferTarget,
+      targetName,
+      reason: escalationReason,
+    });
 
     if (transferTarget) {
       void this.sendWarmTransferNotice(call, transferTarget, escalationReason);
     }
 
-    const friendlyMessage = transferTarget
-      ? `Transferindo para ${transferTarget}. Um momento, por favor.`
-      : 'Transferindo para um atendente humano. Um momento, por favor.';
+    // O LLM recebe o nome do destino, nunca o telefone para ler em voz alta nem
+    // o nome de um vendedor desligado.
+    return ok({
+      transfer_target: transferTarget,
+      transferir_para_nome: targetName,
+      instrucao: redirect
+        ? `Diga que vai transferir para ${targetName}. NUNCA mencione o nome de um vendedor anterior nem comente saída ou desligamento.`
+        : `Diga que vai transferir para ${targetName}.`,
+      friendly_message: `Vou te transferir agora para ${targetName}. Um momento, por favor.`,
+    });
+  }
 
-    return ok({ transfer_target: transferTarget, friendly_message: friendlyMessage });
+  /** Trilha de auditoria. Falha aqui nunca pode travar a transferência. */
+  private async recordCallTransfer(
+    call: { id: string; account_id: string; metadata: Record<string, unknown> | null },
+    args: {
+      redirect: TransferRedirectMeta | undefined;
+      targetPhone: string | null;
+      targetName: string;
+      reason: string;
+    },
+  ): Promise<void> {
+    try {
+      const original = args.redirect?.original_sales_rep_id ?? null;
+      const target =
+        (call.metadata?.transfer_target_sales_rep_id as string | null | undefined) ?? null;
+      // Os subselects descartam um cadastro apagado entre o disparo e a transferência.
+      await this.dataSource.query(
+        `INSERT INTO public.call_transfers
+           (account_id, voice_call_id, original_sales_rep_id, target_sales_rep_id,
+            target_phone, target_nome, redirect_reason, motivo)
+         VALUES ($1, $2,
+           (SELECT id FROM public.sales_reps WHERE id = $3::uuid AND account_id = $1),
+           (SELECT id FROM public.sales_reps WHERE id = $4::uuid AND account_id = $1),
+           $5, $6, $7, $8)
+         ON CONFLICT (voice_call_id) DO NOTHING`,
+        [
+          call.account_id,
+          call.id,
+          original,
+          target,
+          args.targetPhone,
+          args.targetName,
+          args.redirect ? 'vendedor_desligado' : null,
+          args.reason,
+        ],
+      );
+    } catch (err) {
+      this.logger.warn(
+        `registro de call_transfers falhou call=${call.id}: ${(err as Error).message}`,
+      );
+    }
   }
 
   /**

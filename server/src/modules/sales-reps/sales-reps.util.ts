@@ -70,24 +70,320 @@ export type PendenciaReason =
   | 'sem_telefone'
   | 'sem_atendente_padrao';
 
+export type DestinoRedirecionamento = 'CENTRAL_COMERCIAL' | 'VENDEDOR_SUBSTITUTO';
+
+/** Linha de sales_reps usada no roteamento. `active = false` = desligado/demitido. */
+export interface RoutingRep {
+  id: string;
+  nome: string;
+  aliases: string[];
+  match_keys: string[];
+  nome_falado: string | null;
+  phone_e164: string | null;
+  departamento: Departamento;
+  is_default: boolean;
+  active: boolean;
+  destino_redirecionamento: DestinoRedirecionamento;
+  vendedor_substituto_id: string | null;
+  erp_funcionario_id: number | null;
+}
+
 export interface TransferDestination {
   departamento: Departamento;
   /** Telefone E.164 de destino; null = sem destino (ligação segue sem transferência). */
   phone: string | null;
   /** Como a IA cita o destino ("Soraya", "nossa central de atendimento comercial"). */
   atendenteNome: string | null;
-  /** Nome do vendedor do lead quando casou com o cadastro (compat {{vendedor_nome}}). */
+  /** Nome do vendedor que a IA pode citar (compat {{vendedor_nome}}). Nunca um desligado. */
   vendedorNome: string | null;
-  source: 'vendedor' | 'padrao' | 'none';
+  source: 'vendedor' | 'substituto' | 'padrao' | 'none';
   pendencia: { reason: PendenciaReason; key: string } | null;
+  /** Cadastro para onde a ligação vai. */
+  targetSalesRepId: string | null;
+  /** Preenchido quando o lead era de um vendedor desligado e a ligação foi desviada. */
+  redirect: { originalSalesRepId: string; targetSalesRepId: string | null } | null;
 }
 
-interface RepRow {
-  id: string;
-  nome: string;
-  nome_falado: string | null;
-  phone_e164: string | null;
-  is_default: boolean;
+export interface RouteArgs {
+  departamento: Departamento;
+  vendedorNome?: string | null;
+  erpFuncionarioId?: number | null;
+  /** true = ignora o vendedor do lead e vai direto pro atendente padrão (ver isCentralOnlyPersona). */
+  centralOnly?: boolean;
+}
+
+/** Cadastros da conta (ativos e desligados) usados no roteamento. */
+export async function loadRoutingReps(
+  dataSource: Queryable,
+  accountId: string,
+): Promise<RoutingRep[]> {
+  return dataSource.query<RoutingRep[]>(
+    `SELECT id, nome, aliases, match_keys, nome_falado, phone_e164, departamento, is_default,
+            active, destino_redirecionamento, vendedor_substituto_id, erp_funcionario_id
+       FROM public.sales_reps
+      WHERE account_id = $1
+      ORDER BY created_at ASC`,
+    [accountId],
+  );
+}
+
+const ERP_ID_VARIABLE_KEYS = ['erp_funcionario_id', 'vendedor_erp_id', 'vendedor_funcionario_id'];
+
+/** Código do vendedor no ERP, quando a fonte de dados manda um. */
+export function erpFuncionarioIdFrom(variables: Record<string, unknown>): number | null {
+  for (const k of ERP_ID_VARIABLE_KEYS) {
+    const n = Number(variables[k]);
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/**
+ * Cadastro comercial do vendedor do lead. O código do ERP vence o nome. Entre
+ * homônimos, um desligado vence: na dúvida, a ligação não vai para quem saiu.
+ */
+export function findLeadRep(
+  reps: RoutingRep[],
+  args: { vendedorNome?: string | null; erpFuncionarioId?: number | null },
+): RoutingRep | null {
+  const comercial = reps.filter((r) => r.departamento === 'COMERCIAL');
+  if (args.erpFuncionarioId) {
+    const byId = comercial.find((r) => r.erp_funcionario_id === args.erpFuncionarioId);
+    if (byId) return byId;
+  }
+  const key = normalizeVendedorKey(args.vendedorNome);
+  if (!key) return null;
+  // `sort` é estável: no empate vale a ordem de cadastro.
+  return (
+    comercial
+      .filter((r) => r.match_keys.includes(key))
+      .sort(
+        (a, b) =>
+          Number(a.active) - Number(b.active) || Number(!a.phone_e164) - Number(!b.phone_e164),
+      )[0] ?? null
+  );
+}
+
+/** "SORAYA CAPONI UEHARA" → "Soraya"; `nome_falado` preenchido tem prioridade. */
+export function spokenRepName(rep: { nome: string; nome_falado: string | null }): string {
+  const spoken = rep.nome_falado?.trim();
+  if (spoken) return spoken;
+  const first = rep.nome.trim().split(/\s+/)[0] ?? '';
+  return first.charAt(0).toLocaleUpperCase('pt-BR') + first.slice(1).toLocaleLowerCase('pt-BR');
+}
+
+function defaultRep(reps: RoutingRep[], departamento: Departamento): RoutingRep | null {
+  return (
+    reps.find(
+      (r) => r.departamento === departamento && r.is_default && r.active && r.phone_e164,
+    ) ?? null
+  );
+}
+
+/**
+ * Destino de transferência da ligação, SEGREGADO por departamento.
+ *  - COMERCIAL: vendedor do lead (ativo e com telefone) → atendente padrão COMERCIAL → none
+ *    (o chamador ainda pode cair no número da campanha, comportamento legado).
+ *    Vendedor DESLIGADO: substituto configurado, se ativo e com telefone; senão a central.
+ *  - FINANCEIRO: SEMPRE o atendente padrão FINANCEIRO. O vendedor do lead é ignorado de
+ *    propósito: cobrança nunca transborda para a equipe de vendas.
+ */
+export function routeTransfer(reps: RoutingRep[], args: RouteArgs): TransferDestination {
+  const { departamento } = args;
+  const toDefault = (
+    pendencia: TransferDestination['pendencia'],
+    original: RoutingRep | null = null,
+  ): TransferDestination => {
+    const def = defaultRep(reps, departamento);
+    return {
+      departamento,
+      phone: def?.phone_e164 ?? null,
+      atendenteNome: def ? def.nome_falado?.trim() || def.nome : null,
+      vendedorNome: null,
+      source: def ? 'padrao' : 'none',
+      pendencia:
+        !def && (departamento === 'FINANCEIRO' || args.centralOnly || original)
+          ? { reason: 'sem_atendente_padrao', key: departamento.toLowerCase() }
+          : pendencia,
+      targetSalesRepId: def?.id ?? null,
+      redirect: original
+        ? { originalSalesRepId: original.id, targetSalesRepId: def?.id ?? null }
+        : null,
+    };
+  };
+
+  if (departamento === 'FINANCEIRO' || args.centralOnly) return toDefault(null);
+
+  const key = normalizeVendedorKey(args.vendedorNome);
+  const rep = findLeadRep(reps, args);
+  if (!rep) {
+    return toDefault(
+      key ? { reason: 'sem_cadastro', key } : { reason: 'sem_vendedor', key: '(sem vendedor)' },
+    );
+  }
+
+  if (!rep.active) {
+    const substitute =
+      rep.destino_redirecionamento === 'VENDEDOR_SUBSTITUTO'
+        ? reps.find(
+            (r) =>
+              r.id === rep.vendedor_substituto_id &&
+              r.departamento === 'COMERCIAL' &&
+              r.active &&
+              r.phone_e164,
+          )
+        : undefined;
+    if (!substitute) return toDefault(null, rep);
+    const name = spokenRepName(substitute);
+    return {
+      departamento,
+      phone: substitute.phone_e164,
+      atendenteNome: name,
+      vendedorNome: name,
+      source: 'substituto',
+      pendencia: null,
+      targetSalesRepId: substitute.id,
+      redirect: { originalSalesRepId: rep.id, targetSalesRepId: substitute.id },
+    };
+  }
+
+  if (!rep.phone_e164) {
+    return toDefault({ reason: 'sem_telefone', key: key || normalizeVendedorKey(rep.nome) });
+  }
+  return {
+    departamento,
+    phone: rep.phone_e164,
+    atendenteNome: rep.nome_falado?.trim() || rep.nome,
+    vendedorNome: rep.nome,
+    source: 'vendedor',
+    pendencia: null,
+    targetSalesRepId: rep.id,
+    redirect: null,
+  };
+}
+
+const VENDOR_NAME_KEYS = ['vendedor_responsavel', 'vendedor_nome', 'vendedor'];
+const VENDOR_PHONE_KEYS = ['vendedor_telefone', 'telefone_vendedor'];
+/** Identificam o cliente: nunca são apagados, mesmo parecidos com o nome de um vendedor. */
+const CLIENT_KEYS = ['razao_social', 'nome_fantasia', 'cnpj_cpf'];
+
+/**
+ * Tira das variáveis da ligação tudo que levaria a IA a citar um vendedor
+ * desligado. Se o responsável pelo lead saiu, os campos de vendedor passam a
+ * apontar para o `replacement` (substituto) ou ficam vazios — os prompts já
+ * tratam vazio como "nossa equipe comercial".
+ */
+export function scrubDismissedVendors(
+  variables: Record<string, unknown>,
+  reps: RoutingRep[],
+  args: { leadDismissed: boolean; replacementName: string | null; replacementPhone: string | null },
+): Record<string, unknown> {
+  const isDismissedName = (value: string) => findLeadRep(reps, { vendedorNome: value })?.active === false;
+  // Só nomes compostos são procurados no meio de texto livre (um primeiro nome
+  // solto casaria com muita coisa que não é o vendedor).
+  const fullNames = reps
+    .filter((r) => !r.active)
+    .flatMap((r) => r.match_keys)
+    .filter((k) => k.includes(' ') && isDismissedName(k));
+  const mentionsDismissed = (value: string) => {
+    const text = ` ${normalizeVendedorKey(value)} `;
+    return fullNames.some((k) => text.includes(` ${k} `));
+  };
+
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(variables)) {
+    out[key] = value;
+    if (typeof value !== 'string' || CLIENT_KEYS.includes(key)) continue;
+    if (VENDOR_NAME_KEYS.includes(key)) {
+      if (isDismissedName(value)) out[key] = args.replacementName ?? '';
+    } else if (mentionsDismissed(value)) {
+      out[key] = '';
+    }
+  }
+  if (args.leadDismissed) {
+    for (const k of VENDOR_NAME_KEYS) {
+      if (k in out || k === 'vendedor_nome') out[k] = args.replacementName ?? '';
+    }
+    for (const k of VENDOR_PHONE_KEYS) {
+      if (k in out) out[k] = args.replacementPhone ?? '';
+    }
+  }
+  return out;
+}
+
+/** Sem acesso ao cadastro, não dá para saber quem saiu: não cita vendedor nenhum. */
+export function hideAllVendors(variables: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...variables };
+  for (const k of [...VENDOR_NAME_KEYS, ...VENDOR_PHONE_KEYS]) {
+    if (k in out) out[k] = '';
+  }
+  return out;
+}
+
+/**
+ * Tudo que o disparo (e a prévia) precisa saber sobre o vendedor de um lead:
+ * destino da transferência e variáveis seguras para a IA.
+ */
+export function planCallTransfer(
+  reps: RoutingRep[],
+  variables: Record<string, unknown>,
+  args: {
+    departamento: Departamento;
+    centralOnly?: boolean;
+    /** Vendedor da empresa do contato, usado quando as variáveis não trazem nenhum. */
+    fallbackVendedor?: string | null;
+  },
+): {
+  dest: TransferDestination;
+  leadVendedor: string | undefined;
+  /** Nome que a IA pode citar como {{vendedor_nome}}; null = não citar. */
+  vendedorNome: string | null;
+  variables: Record<string, unknown>;
+} {
+  // `vendedor_responsavel` (carteira/lista, editável pelo time) vence `vendedor_nome`
+  // (vendedor da cotação no ERP): um contato pode ter as duas chaves com valores
+  // diferentes, e a edição deliberada na lista é a intenção do operador.
+  const leadVendedor =
+    VENDOR_NAME_KEYS.map((k) => variables[k]).find(
+      (v): v is string => typeof v === 'string' && v.trim() !== '',
+    ) ??
+    args.fallbackVendedor ??
+    undefined;
+  // O código do ERP se refere ao vendedor do cadastro; não passa por cima da escolha do time.
+  const erpFuncionarioId = variables.vendedor_responsavel
+    ? null
+    : erpFuncionarioIdFrom(variables);
+  const lead = { vendedorNome: leadVendedor, erpFuncionarioId };
+  const dest = routeTransfer(reps, {
+    departamento: args.departamento,
+    centralOnly: args.centralOnly,
+    ...lead,
+  });
+  const leadDismissed = findLeadRep(reps, lead)?.active === false;
+  // Só um substituto pode ser citado no lugar de quem saiu.
+  const replacementName =
+    leadDismissed && dest.source === 'substituto' ? dest.vendedorNome : null;
+  return {
+    dest,
+    leadVendedor,
+    // centralOnly: não expõe o vendedor do lead — a IA sempre fala "central
+    // comercial", nunca o nome de quem perdeu a venda.
+    vendedorNome: args.centralOnly
+      ? null
+      : leadDismissed
+        ? replacementName
+        : (dest.vendedorNome ?? leadVendedor ?? null),
+    variables: scrubDismissedVendors(variables, reps, {
+      leadDismissed,
+      replacementName,
+      replacementPhone: args.departamento === 'COMERCIAL' ? dest.phone : null,
+    }),
+  };
+}
+
+/** Instrução anexada ao prompt da ligação desviada. Não leva o nome antigo de propósito. */
+export function buildRedirectPromptBlock(destino: string): string {
+  return `\n\n# TRANSFERÊNCIA NESTA LIGAÇÃO\nQuem atende este cliente agora é: ${destino}. Ao transferir, diga: "Vou te transferir agora para ${destino}". NUNCA cite o nome de um vendedor anterior nem comente saída ou desligamento de ninguém. Se o cliente perguntar por outra pessoa, diga apenas que ${destino} vai atendê-lo.`;
 }
 
 /** Atendente padrão ativo do departamento (com telefone), ou null. */
@@ -96,101 +392,9 @@ export async function getDefaultAtendente(
   accountId: string,
   departamento: Departamento,
 ): Promise<{ nome: string; nomeFalado: string; phone: string } | null> {
-  const rows = await dataSource.query<RepRow[]>(
-    `SELECT id, nome, nome_falado, phone_e164, is_default FROM public.sales_reps
-      WHERE account_id = $1 AND departamento = $2 AND is_default AND active
-        AND phone_e164 IS NOT NULL
-      LIMIT 1`,
-    [accountId, departamento],
-  );
-  const r = rows[0];
+  const r = defaultRep(await loadRoutingReps(dataSource, accountId), departamento);
   if (!r?.phone_e164) return null;
   return { nome: r.nome, nomeFalado: r.nome_falado?.trim() || r.nome, phone: r.phone_e164 };
-}
-
-/**
- * Destino de transferência da ligação, SEGREGADO por departamento.
- *  - COMERCIAL: vendedor do lead (rep COMERCIAL com telefone) → atendente padrão COMERCIAL → none
- *    (o chamador ainda pode cair no número da campanha, comportamento legado).
- *  - FINANCEIRO: SEMPRE o atendente padrão FINANCEIRO. O vendedor do lead é ignorado de
- *    propósito: cobrança nunca transborda para a equipe de vendas.
- * Singleton-safe (DataSource direto): usado pelo disparador, fora de request/tenant.
- */
-export async function resolveTransferDestination(
-  dataSource: Queryable,
-  args: {
-    accountId: string;
-    departamento: Departamento;
-    vendedorNome?: string | null;
-    /** true = ignora o vendedor do lead e vai direto pro atendente padrão (ver isCentralOnlyPersona). */
-    centralOnly?: boolean;
-  },
-): Promise<TransferDestination> {
-  const { accountId, departamento } = args;
-  const base = {
-    departamento,
-    vendedorNome: null as string | null,
-  };
-
-  if (departamento === 'FINANCEIRO') {
-    const def = await getDefaultAtendente(dataSource, accountId, 'FINANCEIRO');
-    if (def) {
-      return { ...base, phone: def.phone, atendenteNome: def.nomeFalado, source: 'padrao', pendencia: null };
-    }
-    return {
-      ...base,
-      phone: null,
-      atendenteNome: null,
-      source: 'none',
-      pendencia: { reason: 'sem_atendente_padrao', key: 'financeiro' },
-    };
-  }
-
-  if (args.centralOnly) {
-    const def = await getDefaultAtendente(dataSource, accountId, 'COMERCIAL');
-    if (def) {
-      return { ...base, phone: def.phone, atendenteNome: def.nomeFalado, source: 'padrao', pendencia: null };
-    }
-    return {
-      ...base,
-      phone: null,
-      atendenteNome: null,
-      source: 'none',
-      pendencia: { reason: 'sem_atendente_padrao', key: 'comercial' },
-    };
-  }
-
-  const key = normalizeVendedorKey(args.vendedorNome);
-  let pendencia: TransferDestination['pendencia'] = null;
-  if (!key) {
-    pendencia = { reason: 'sem_vendedor', key: '(sem vendedor)' };
-  } else {
-    const rows = await dataSource.query<RepRow[]>(
-      `SELECT id, nome, nome_falado, phone_e164, is_default FROM public.sales_reps
-        WHERE account_id = $1 AND departamento = 'COMERCIAL' AND active AND $2 = ANY(match_keys)
-        ORDER BY (phone_e164 IS NOT NULL) DESC, created_at ASC
-        LIMIT 1`,
-      [accountId, key],
-    );
-    const rep = rows[0];
-    if (rep?.phone_e164) {
-      return {
-        ...base,
-        vendedorNome: rep.nome,
-        phone: rep.phone_e164,
-        atendenteNome: rep.nome_falado?.trim() || rep.nome,
-        source: 'vendedor',
-        pendencia: null,
-      };
-    }
-    pendencia = { reason: rep ? 'sem_telefone' : 'sem_cadastro', key };
-  }
-
-  const def = await getDefaultAtendente(dataSource, accountId, 'COMERCIAL');
-  if (def) {
-    return { ...base, phone: def.phone, atendenteNome: def.nomeFalado, source: 'padrao', pendencia };
-  }
-  return { ...base, phone: null, atendenteNome: null, source: 'none', pendencia };
 }
 
 /** Upsert da pendência aberta (uma por conta+departamento+vendedor+motivo; conta ocorrências). */
