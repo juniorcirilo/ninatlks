@@ -89,6 +89,39 @@ export const deleteCobrancaTitulo = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/**
+ * Confirma manualmente que um título foi pago — enquanto o ERP não manda
+ * esse evento de volta sozinho (via webhook), é assim que o operador evita
+ * que a régua de cobrança continue ligando para quem já pagou. Cancela na
+ * hora os contatos de campanha de cobrança ainda não discados e os próximos
+ * passos de cadência pendentes deste cliente (função
+ * `cobranca_titulo_confirm_payment`, SECURITY DEFINER — precisa disso porque
+ * `voice_campaign_contacts`/`follow_up_executions` não são editáveis por
+ * qualquer membro da conta via RLS comum).
+ */
+export const confirmCobrancaPayment = createServerFn({ method: "POST" })
+  .middleware([requireSessionAuth])
+  .inputValidator((d) =>
+    z.object({ accountId: z.string().uuid().optional(), tituloId: z.string().uuid() }).parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const accountId = requireAccountId(context);
+    const rows = await query<{
+      cobranca_titulo_confirm_payment: {
+        ok: boolean;
+        reason?: string;
+        campaign_contacts_canceled?: number;
+        cadences_canceled?: number;
+      };
+    }>(
+      `SELECT public.cobranca_titulo_confirm_payment($1, $2, $3) AS cobranca_titulo_confirm_payment`,
+      [accountId, data.tituloId, context.userId],
+    );
+    const result = rows[0]?.cobranca_titulo_confirm_payment;
+    if (!result?.ok) throw new Error("Título não encontrado");
+    return result;
+  });
+
 /** Apaga TODOS os títulos de cobrança desta conta — reset da tela, não some
  * com os clientes/contatos, só com as linhas de `cobranca_titulos` e as
  * pendências da última sincronização. */

@@ -11,6 +11,7 @@ import {
   createOutboundVoiceCallRow,
   finalizeOutboundVoiceCall,
 } from './el-outbound-cron.util';
+import { spokenAgentName } from '../../voice/persona-desfechos.util';
 
 interface DueMeetingBase {
   id: string;
@@ -138,7 +139,7 @@ async function dispatchReminder(
     meeting_starts_at_iso: meeting.starts_at,
     meeting_starts_at_human: startsHuman,
     lead_name: leadName,
-    agent_name: persona.name ?? 'Nina',
+    agent_name: spokenAgentName(persona),
     voice_call_id: callId,
   };
   const firstMessage = `Oi ${leadName}, é a Nina lembrando da nossa reunião ${startsHuman}. Tudo confirmado?`;
@@ -192,7 +193,7 @@ async function dispatchReschedule(
     meeting_starts_at_iso: meeting.starts_at,
     meeting_starts_at_human: startsHuman,
     lead_name: leadName,
-    agent_name: persona.name ?? 'Nina',
+    agent_name: spokenAgentName(persona),
     voice_call_id: callId,
   };
   const firstMessage = `Oi ${leadName}, é a Nina. Notei que você não conseguiu participar da nossa reunião ${startsHuman}. Tudo certo?`;

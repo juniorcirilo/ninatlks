@@ -18,6 +18,21 @@ const TRIGGER_EVENTS = [
 ];
 const CHANNELS = ['voice', 'whatsapp', 'email'];
 
+/** Uma variante de mensagem pra teste A/B de step de WhatsApp — ver
+ * cadence-tick.processor.ts (sorteio ponderado) e
+ * cadence_step_variant_log (métrica de envio por variante). */
+export class CadenceStepVariantDto {
+  @IsString()
+  key!: string;
+
+  @IsString()
+  message!: string;
+
+  @IsOptional()
+  @IsNumber()
+  weight?: number;
+}
+
 export class CadenceStepDto {
   @IsNumber()
   offset_hours!: number;
@@ -32,6 +47,14 @@ export class CadenceStepDto {
   @IsOptional()
   @IsString()
   message?: string | null;
+
+  /** Quando presente (2+ itens), o step sorteia uma variante por peso em vez
+   * de usar `message` — só vale para channel='whatsapp'. */
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CadenceStepVariantDto)
+  variants?: CadenceStepVariantDto[];
 }
 
 export class UpsertCadenceDto {

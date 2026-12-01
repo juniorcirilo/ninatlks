@@ -27,7 +27,12 @@ import {
  * auth is the shared secret checked by AgentToolsAuthGuard, so every route
  * opts out of the global SessionAuthGuard via @Public().
  */
-/** O header do ElevenLabs ({{system__conversation_id}}) é confiável; o body pode vir inventado pelo LLM. */
+/** Só um id real vale: agentes sincronizados antes mandavam o texto "{{system__conversation_id}}". */
+function realConversationId(header: string | undefined): string | null {
+  return header?.startsWith('conv_') ? header : null;
+}
+
+/** Header com id real prevalece; o body pode vir inventado pelo LLM. */
 function withConversationHeader<T extends { conversation_id?: string }>(
   dto: T,
   header: string | undefined,
@@ -76,7 +81,7 @@ export class AgentToolsController {
   ): Promise<void> {
     const { status, body } = await this.agentTools.qualifyLead(
       dto,
-      conversationIdHeader ?? null,
+      realConversationId(conversationIdHeader),
     );
     res.status(status).json(body);
   }
@@ -91,7 +96,7 @@ export class AgentToolsController {
   ): Promise<void> {
     const { status, body } = await this.agentTools.registrarDesfechoCobranca(
       dto,
-      conversationIdHeader ?? null,
+      realConversationId(conversationIdHeader),
     );
     res.status(status).json(body);
   }
@@ -117,7 +122,7 @@ export class AgentToolsController {
   ): Promise<void> {
     const { status, body } = await this.agentTools.registrarTransferencia(
       dto,
-      conversationIdHeader ?? null,
+      realConversationId(conversationIdHeader),
     );
     res.status(status).json(body);
   }

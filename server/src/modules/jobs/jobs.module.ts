@@ -7,6 +7,7 @@ import { IngestModule } from '../ingest/ingest.module';
 import { WhatsAppModule } from '../whatsapp/whatsapp.module';
 import { MediaCleanupProcessor } from './processors/media-cleanup.processor';
 import { RateLimitAlertProcessor } from './processors/rate-limit-alert.processor';
+import { CampaignHealthAlertProcessor } from './processors/campaign-health-alert.processor';
 import {
   MeetingReminderTickProcessor,
   MeetingNoshowTickProcessor,
@@ -54,6 +55,7 @@ import { JobsSchedulerService } from './jobs-scheduler.service';
     BullModule.registerQueue(
       { name: 'media-cleanup' },
       { name: 'rate-limit-alert' },
+      { name: 'campaign-health-alert' },
       { name: 'meeting-reminder-tick' },
       { name: 'meeting-noshow-tick' },
       { name: 'cadence-tick' },
@@ -69,6 +71,7 @@ import { JobsSchedulerService } from './jobs-scheduler.service';
   providers: [
     MediaCleanupProcessor,
     RateLimitAlertProcessor,
+    CampaignHealthAlertProcessor,
     MeetingReminderTickProcessor,
     MeetingNoshowTickProcessor,
     CadenceTickProcessor,

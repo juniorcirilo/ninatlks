@@ -4,11 +4,27 @@ export type CadenceTriggerEvent = "stage_change" | "manual" | "no_show" | "meeti
 
 export type CadenceChannel = "voice" | "whatsapp" | "email";
 
+export type CadenceStepVariant = {
+  key: string;
+  message: string;
+  weight?: number;
+};
+
 export type CadenceStep = {
   offset_hours: number;
   channel: CadenceChannel;
   template_key?: string | null;
   message?: string | null;
+  /** Teste A/B (só WhatsApp): quando presente (2+ itens), sorteia uma
+   * variante por peso em vez de usar `message`. */
+  variants?: CadenceStepVariant[];
+};
+
+export type CadenceVariantMetric = {
+  step_index: number;
+  variant_key: string;
+  sent: number;
+  failed: number;
 };
 
 export type Cadence = {
@@ -40,6 +56,15 @@ export const CHANNEL_LABEL: Record<CadenceChannel, string> = {
 
 export async function fetchCadences(accountId: string): Promise<Cadence[]> {
   return apiClient.get<Cadence[]>(`/accounts/${accountId}/cadences`);
+}
+
+export async function fetchCadenceVariantMetrics(
+  accountId: string,
+  cadenceId: string,
+): Promise<CadenceVariantMetric[]> {
+  return apiClient.get<CadenceVariantMetric[]>(
+    `/accounts/${accountId}/cadences/${cadenceId}/variant-metrics`,
+  );
 }
 
 export async function upsertCadence(input: {

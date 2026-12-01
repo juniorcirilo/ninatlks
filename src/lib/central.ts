@@ -124,6 +124,9 @@ export const QUICK_FILTERS: { id: QuickFilter; label: string }[] = [
   { id: "inactive", label: "Inativos" },
 ];
 
+/** Mesmo teto de CENTRAL_LIST_LIMIT em contacts.service.ts. */
+export const CENTRAL_LIST_LIMIT = 10000;
+
 export async function fetchCentralContacts(accountId: string): Promise<CentralContact[]> {
   return apiClient.get<CentralContact[]>(`/accounts/${accountId}/contacts`);
 }

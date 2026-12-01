@@ -20,6 +20,7 @@ export class PgListenService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PgListenService.name);
   private client?: Client;
   private stopped = false;
+  private reconnectTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly config: ConfigService,
@@ -32,7 +33,23 @@ export class PgListenService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy(): void {
     this.stopped = true;
+    clearTimeout(this.reconnectTimer);
     void this.client?.end();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      // Postgres ainda fora do ar (recriação do container, DNS sem o host):
+      // uma rejeição não tratada aqui derrubava o processo inteiro da API.
+      this.connect().catch((err: Error) => {
+        this.logger.warn(
+          `LISTEN reconnect failed: ${err.message} — retrying in 3s`,
+        );
+        this.scheduleReconnect();
+      });
+    }, 3000);
   }
 
   private async connect(): Promise<void> {
@@ -45,7 +62,7 @@ export class PgListenService implements OnModuleInit, OnModuleDestroy {
     client.on('end', () => {
       if (this.stopped) return;
       this.logger.warn('LISTEN connection closed — reconnecting in 3s');
-      setTimeout(() => void this.connect(), 3000);
+      this.scheduleReconnect();
     });
     client.on('notification', (msg) => {
       if (msg.channel !== 'app_changes' || !msg.payload) return;

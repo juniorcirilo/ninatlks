@@ -1,3 +1,5 @@
+import { spokenAgentName } from './persona-desfechos.util';
+import { fillMissingDynamicVariables } from '../jobs/processors/el-outbound-cron.util';
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { buildSystemPromptWithGuardrails } from './sdr-guardrails.util';
@@ -79,7 +81,17 @@ export class CallPersonalizationService {
       const persona = rows[0];
       if (persona) {
         accountId = persona.account_id;
-        personaName = persona.name ?? personaName;
+        // A função de personalização não devolve config.
+        const configRows = await this.dataSource.query<
+          { config: Record<string, unknown> | null }[]
+        >(
+          `SELECT config FROM agent_personas WHERE elevenlabs_agent_id = $1 AND account_id = $2 LIMIT 1`,
+          [payload.agent_id, persona.account_id],
+        );
+        personaName = spokenAgentName(
+          { name: persona.name, config: configRows[0]?.config },
+          personaName,
+        );
         personaSystemPrompt = persona.system_prompt;
         personaFirstMessage = persona.first_message;
       }
@@ -234,7 +246,11 @@ export class CallPersonalizationService {
           language: PT_LANGUAGE,
         },
       },
-      dynamic_variables: dynamicVariables,
+      dynamic_variables: fillMissingDynamicVariables(
+        dynamicVariables,
+        enrichedPrompt,
+        greeting,
+      ),
     };
   }
 }

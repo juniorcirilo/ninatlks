@@ -11,6 +11,8 @@ import {
   Activity,
   Pencil,
   Trash2,
+  Wallet,
+  Clock,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAccount } from "@/lib/account-context";
@@ -138,6 +140,25 @@ function CampaignsPage() {
             <FunnelKpi icon={<ArrowRightLeft className="h-4 w-4" />} label="Escalações" value={`${escRate}%`} sub={`${agg.escalated} handoffs`} tone="sky" />
             <FunnelKpi icon={<PhoneOff className="h-4 w-4" />} label="Falhas" value={`${failRate}%`} sub={`${agg.failed} de ${agg.placed} tentativas`} tone="rose" />
           </div>
+
+          {agg.valor_recuperado_total > 0 && (
+            <div className="grid gap-3 md:grid-cols-2">
+              <FunnelKpi
+                icon={<Wallet className="h-4 w-4" />}
+                label="Valor recuperado (cobrança)"
+                value={agg.valor_recuperado_total.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                sub="Confirmado manualmente em /cobrancas"
+                tone="emerald"
+              />
+              <FunnelKpi
+                icon={<Clock className="h-4 w-4" />}
+                label="Minutos de ligação"
+                value={`${Math.round(agg.total_call_minutes)} min`}
+                sub="Todas as campanhas — proxy de custo (sem tarifa R$/min configurada)"
+                tone="sky"
+              />
+            </div>
+          )}
 
           <div className="rounded-xl border border-gray-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-4">
             <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold">

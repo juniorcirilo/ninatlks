@@ -6,6 +6,11 @@ import {
   Scope,
 } from '@nestjs/common';
 import { TenantTxHost } from '../../common/tenant-tx.host';
+import { transferDepartamento } from '../sales-reps/sales-reps.util';
+import { spokenAgentName } from '../voice/persona-desfechos.util';
+import { leadFirstName, tempoSemComprar } from '../voice/lead-vars.util';
+import { buildFollowupSystemPrompt } from '../jobs/processors/el-outbound-cron.util';
+import { renderTemplate } from '../../common/template.util';
 
 export interface CampaignRow {
   id: string;
@@ -30,6 +35,14 @@ export interface CampaignRow {
   finished_at: Date | null;
   min_minutes_between_attempts: number | null;
   max_attempts_per_day: number | null;
+  /** Soma de `cobranca_titulos.valor_ja_pago` confirmado manualmente
+   * (/cobrancas, "Confirmar pagamento") para contatos desta campanha. Só
+   * preenchido para campaign_kind='cobranca'; null nas demais — não existe
+   * "recuperação" equivalente em prospecção/pós-venda. */
+  valor_recuperado: number | null;
+  /** Minutos de ligação somados desta campanha — proxy de custo (não há
+   * tarifa R$/minuto configurada em nenhuma tabela do produto). */
+  total_call_duration_sec: number;
 }
 
 export interface CampaignDetailRow extends CampaignRow {
@@ -124,10 +137,27 @@ const LIVE_COUNTERS = `
   (SELECT COUNT(*) FROM voice_campaign_contacts WHERE campaign_id = vc.id AND status IN ('placed','ringing'))::int AS ringing_count,
   (SELECT COUNT(*) FROM voice_campaign_contacts WHERE campaign_id = vc.id AND status = 'connected')::int AS in_progress_count`;
 
+// ROI financeiro (auditoria 2026-11-11, item DEPOIS #15) — só pra campanhas
+// de cobrança, e só com dado real: valor_recuperado soma o que foi
+// confirmado via "Confirmar pagamento" em /cobrancas (pago_confirmado_em),
+// nunca um status de texto livre do ERP que pode variar por conta. Não há
+// custo em R$/minuto configurado em lugar nenhum do schema — mostrar um
+// "custo" inventado seria pior que não mostrar nada, então o proxy de custo
+// é minutos de ligação (total_call_duration_sec), dado real.
+const ROI_COLUMNS = `
+  (CASE WHEN vc.campaign_kind = 'cobranca' THEN (
+     SELECT coalesce(sum(t.valor_ja_pago), 0)::float8 FROM public.cobranca_titulos t
+      WHERE t.account_id = vc.account_id AND t.pago_confirmado_em IS NOT NULL
+        AND EXISTS (SELECT 1 FROM public.voice_campaign_contacts vcc2
+                     WHERE vcc2.campaign_id = vc.id AND vcc2.contact_id = t.contact_id)
+   ) ELSE NULL END) AS valor_recuperado,
+  (SELECT coalesce(sum(vcc3.call_duration_sec), 0)::int FROM public.voice_campaign_contacts vcc3
+    WHERE vcc3.campaign_id = vc.id) AS total_call_duration_sec`;
+
 const CAMPAIGN_COLUMNS = `vc.id, vc.name, vc.status, vc.campaign_kind, vc.total_contacts, vc.placed_count,
   vc.connected_count, vc.escalated_count, vc.voicemail_count, vc.failed_count, vc.created_at,
   vc.scheduled_at, vc.started_at, vc.finished_at, vc.min_minutes_between_attempts,
-  vc.max_attempts_per_day, ${LIVE_COUNTERS}`;
+  vc.max_attempts_per_day, ${LIVE_COUNTERS}, ${ROI_COLUMNS}`;
 
 @Injectable({ scope: Scope.REQUEST })
 export class CampaignsService {
@@ -152,6 +182,136 @@ export class CampaignsService {
     );
     if (!rows.length) throw new NotFoundException('campaign not found');
     return rows[0];
+  }
+
+  /**
+   * Pré-visualização de roteiro (auditoria 2026-11-11, item DEPOIS #12 —
+   * "simulador de chamada sem custo real"). A API de simulação de conversa
+   * da ElevenLabs (`/simulate-conversation`) foi descontinuada em 31/10/2026
+   * — por isso este preview não roda uma conversa simulada pela IA; ele
+   * monta e renderiza exatamente o que o disparo real monta (first_message +
+   * system_prompt + dynamic_variables, mesma função buildFollowupSystemPrompt
+   * e mesmas chaves de variável do VoiceCampaignDispatchProcessor), sem
+   * discar e sem custo de telefonia. Reporta `missing_variables`: toda
+   * {{chave}} usada no roteiro sem valor resolvido — é exatamente a classe de
+   * bug que hoje aborta a ligação de verdade na ElevenLabs
+   * ("Dynamic variable '...' is not available").
+   *
+   * NÃO calcula o número de transferência (telefone_atendente) nem o bloco
+   * de categorias de desfecho (outcomesBlock) — ambos vivem como lógica
+   * privada do dispatcher e dependem do contato real sendo discado; duplicar
+   * aqui arriscaria os dois diferirem silenciosamente do disparo real.
+   */
+  async previewScript(
+    accountId: string,
+    campaignId: string,
+  ): Promise<{
+    first_message: string;
+    system_prompt_preview: string;
+    dynamic_variables: Record<string, string>;
+    missing_variables: string[];
+    sample_contact_name: string | null;
+    note: string;
+  }> {
+    const campRows = await this.tx.manager.query<
+      {
+        persona_id: string | null;
+        opening_script: string | null;
+        campaign_kind: string | null;
+      }[]
+    >(
+      `SELECT persona_id, opening_script, campaign_kind FROM voice_campaigns WHERE id = $1 AND account_id = $2`,
+      [campaignId, accountId],
+    );
+    const camp = campRows[0];
+    if (!camp) throw new NotFoundException('campaign not found');
+    if (!camp.persona_id)
+      throw new BadRequestException('campanha sem persona configurada');
+
+    const personaRows = await this.tx.manager.query<
+      {
+        name: string | null;
+        system_prompt: string | null;
+        first_message: string | null;
+        config: Record<string, unknown> | null;
+      }[]
+    >(
+      `SELECT name, system_prompt, first_message, config FROM agent_personas WHERE id = $1 AND account_id = $2`,
+      [camp.persona_id, accountId],
+    );
+    const persona = personaRows[0];
+    if (!persona) throw new NotFoundException('persona not found');
+
+    const sampleRows = await this.tx.manager.query<
+      {
+        contact_name: string | null;
+        company_display_name: string | null;
+        variables: Record<string, unknown> | null;
+      }[]
+    >(
+      `SELECT c.name AS contact_name, cs.company_name AS company_display_name, vcc.variables
+         FROM voice_campaign_contacts vcc
+         LEFT JOIN contacts c ON c.id = vcc.contact_id
+         LEFT JOIN company_settings cs ON cs.account_id = vcc.account_id
+        WHERE vcc.campaign_id = $1
+        ORDER BY vcc.created_at ASC LIMIT 1`,
+      [campaignId],
+    );
+    const sample = sampleRows[0];
+    const leadName = leadFirstName(sample?.contact_name ?? 'Cliente Exemplo', {
+      config: persona.config,
+      cnpjCpf: sample?.variables?.cnpj_cpf,
+    });
+
+    const departamento = transferDepartamento({
+      persona: { name: persona.name, config: persona.config },
+      campaignKind: camp.campaign_kind,
+    });
+
+    const dynamicVariables: Record<string, string> = {
+      ...Object.fromEntries(
+        Object.entries(sample?.variables ?? {}).map(([k, v]) => [k, String(v)]),
+      ),
+      campaign_id: campaignId,
+      call_purpose: camp.campaign_kind === 'cobranca' ? 'cobranca' : 'followup',
+      agent_name: spokenAgentName(persona),
+      lead_name: leadName,
+      tempo_sem_comprar:
+        String(sample?.variables?.tempo_sem_comprar ?? '') ||
+        tempoSemComprar(sample?.variables?.ultimo_pedido_data),
+      company_name: sample?.company_display_name ?? 'nossa empresa',
+      atendente_departamento: departamento,
+      // Só o disparo real resolve o destino (vendedor/atendente padrão) —
+      // ver aviso na nota devolvida.
+      telefone_atendente: '',
+    };
+
+    const firstMessageRaw =
+      camp.opening_script ?? persona.first_message ?? 'Olá, tudo bem?';
+    const systemPromptRaw = buildFollowupSystemPrompt(
+      persona.system_prompt,
+      departamento,
+    );
+
+    const missing = [
+      ...new Set(
+        [firstMessageRaw, systemPromptRaw].flatMap((text) =>
+          [...text.matchAll(/\{\{\s*([\w.]+)\s*\}\}/g)].map((m) => m[1]),
+        ),
+      ),
+    ].filter(
+      (k) => !(k in dynamicVariables) && !k.startsWith('system__'),
+    );
+
+    return {
+      first_message: renderTemplate(firstMessageRaw, dynamicVariables),
+      system_prompt_preview: renderTemplate(systemPromptRaw, dynamicVariables),
+      dynamic_variables: dynamicVariables,
+      missing_variables: missing,
+      sample_contact_name: sample?.contact_name ?? null,
+      note:
+        'Pré-visualização apenas — não disca de verdade e não tem custo de telefonia. Não inclui o número de transferência nem o bloco de categorias de desfecho, calculados só no disparo real.',
+    };
   }
 
   /** Ported from supabase/functions/voice-campaign-export. */

@@ -11,6 +11,8 @@ import {
   Eye,
   Inbox,
   RotateCcw,
+  FlaskConical,
+  AlertTriangle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAccount } from "@/lib/account-context";
@@ -20,6 +22,7 @@ import {
   fetchCampaignContacts,
   fetchEnrollmentBatches,
   fetchBatchPreview,
+  fetchCampaignScriptPreview,
   decideEnrollmentBatch,
   updateCampaignStatus,
   retryFailedCampaignContacts,
@@ -30,7 +33,15 @@ import {
   type CampaignKind,
   type EnrollmentBatch,
   type BatchPreviewRow,
+  type CampaignScriptPreview,
 } from "@/lib/campaigns";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_authenticated/campanhas/$campaignId")({
@@ -175,6 +186,8 @@ function CampaignDetailPage() {
   const [contacts, setContacts] = useState<ContactRow[]>([]);
   const [batches, setBatches] = useState<EnrollmentBatch[]>([]);
   const [loading, setLoading] = useState(true);
+  const [preview, setPreview] = useState<CampaignScriptPreview | null>(null);
+  const [previewing, setPreviewing] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!accountId) return;
@@ -253,6 +266,19 @@ function CampaignDetailPage() {
     }
   };
 
+  const handlePreview = async () => {
+    if (!accountId || previewing) return;
+    setPreviewing(true);
+    try {
+      const p = await fetchCampaignScriptPreview(accountId, campaignId);
+      setPreview(p);
+    } catch (e: any) {
+      toast.error(e?.message ?? "falha ao pré-visualizar roteiro");
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex h-[60vh] items-center justify-center">
@@ -307,6 +333,18 @@ function CampaignDetailPage() {
           </div>
         </div>
         <div className="flex gap-2">
+          <button
+            onClick={handlePreview}
+            disabled={previewing}
+            className="inline-flex items-center gap-2 rounded-md border border-input bg-background px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-60"
+          >
+            {previewing ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <FlaskConical className="h-4 w-4" />
+            )}
+            Pré-visualizar roteiro
+          </button>
           {(campaign.status === "draft" ||
             campaign.status === "paused" ||
             campaign.status === "scheduled") && (
@@ -497,6 +535,54 @@ function CampaignDetailPage() {
           </table>
         </div>
       </div>
+
+      <Dialog open={!!preview} onOpenChange={(o) => !o && setPreview(null)}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Pré-visualização do roteiro</DialogTitle>
+            <DialogDescription>
+              {preview?.note}
+            </DialogDescription>
+          </DialogHeader>
+          {preview && (
+            <div className="space-y-4 text-sm">
+              {preview.missing_variables.length > 0 && (
+                <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <div>
+                    <p className="font-medium">
+                      Variável sem valor: {preview.missing_variables.join(", ")}
+                    </p>
+                    <p className="mt-0.5 text-muted-foreground">
+                      Na ligação real, isso pode abortar a chamada na ElevenLabs — confira o
+                      roteiro/campanha antes de colocar no ar.
+                    </p>
+                  </div>
+                </div>
+              )}
+              <div>
+                <p className="mb-1 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                  Primeira fala
+                </p>
+                <p className="rounded-md border border-input bg-muted/40 p-3 text-sm">
+                  {preview.first_message}
+                </p>
+              </div>
+              <div>
+                <p className="mb-1 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                  Prompt do agente (sem o bloco de categorias de desfecho)
+                </p>
+                <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap rounded-md border border-input bg-muted/40 p-3 text-xs">
+                  {preview.system_prompt_preview}
+                </pre>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Exemplo baseado em: {preview.sample_contact_name ?? "Cliente Exemplo (nenhum contato real na campanha ainda)"}
+              </p>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

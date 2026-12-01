@@ -50,6 +50,7 @@ export interface ErpQuoteRow {
   companyId: string | null;
   razaoSocial: string | null;
   nomeFantasia: string | null;
+  aprovadoConfirmadoEm: string | null;
 }
 
 /** Orçamentos com persona_id apontando pra persona de orçamento (document_kind
@@ -124,6 +125,7 @@ export async function fetchErpQuotes(userId: string, accountId: string): Promise
     nome_fantasia: string | null;
     vendedor_nome_erp: string | null;
     vendedor_resolved_nome: string | null;
+    aprovado_confirmado_em: string | null;
   }>(
     userId,
     accountId,
@@ -131,7 +133,8 @@ export async function fetchErpQuotes(userId: string, accountId: string): Promise
             o.numero_orcamento, o.pedido_cliente, o.valor_total, o.data_emissao,
             o.data_previsao, o.status_orcamento,
             co.id AS company_id, co.razao_social, co.nome_fantasia, co.vendedor_nome_erp,
-            coalesce(p.display_name, p.name, p.email) AS vendedor_resolved_nome
+            coalesce(p.display_name, p.name, p.email) AS vendedor_resolved_nome,
+            o.aprovado_confirmado_em
        FROM public.orcamentos_erp o
        JOIN public.contacts c ON c.id = o.contact_id
        LEFT JOIN public.companies co ON co.id = c.company_id
@@ -164,5 +167,6 @@ export async function fetchErpQuotes(userId: string, accountId: string): Promise
     // não existe outro campo de nome pra cliente B2B).
     razaoSocial: r.razao_social ?? r.name,
     nomeFantasia: r.nome_fantasia,
+    aprovadoConfirmadoEm: r.aprovado_confirmado_em,
   }));
 }

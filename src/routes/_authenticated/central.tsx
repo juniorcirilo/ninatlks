@@ -44,6 +44,7 @@ import {
 } from "@/components/ui/select";
 import {
   fetchCentralContacts,
+  CENTRAL_LIST_LIMIT,
   applyQuickFilter,
   fetchContactTimeline,
   updateContactOps,
@@ -286,9 +287,9 @@ function CentralPage() {
     return map;
   }, [rows]);
 
-  // O backend limita a listagem a 1000 contatos (contacts.service.ts). Acima
-  // disso a lista fica truncada silenciosamente — avisamos o usuário.
-  const truncated = rows.length >= 1000;
+  // O backend tem um teto de linhas (contacts.service.ts). Acima disso a lista
+  // fica truncada — avisamos o usuário.
+  const truncated = rows.length >= CENTRAL_LIST_LIMIT;
 
   if (loading) {
     return (
@@ -378,8 +379,8 @@ function CentralPage() {
       {truncated && (
         <div className="mb-4 flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-          Exibindo os 1000 contatos mais recentes. Pode haver mais contatos na conta — use a busca para
-          encontrar contatos específicos ou exporte por lista.
+          Exibindo os {CENTRAL_LIST_LIMIT.toLocaleString("pt-BR")} contatos com atividade mais recente. Os
+          demais não aparecem nesta tela, nem na busca.
         </div>
       )}
 

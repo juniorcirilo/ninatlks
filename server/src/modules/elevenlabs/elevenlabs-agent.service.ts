@@ -13,6 +13,11 @@ import {
   ElevenLabsError,
 } from './elevenlabs-client.service';
 import { buildSystemPromptWithGuardrails } from '../voice/sdr-guardrails.util';
+import {
+  personaDesfechos,
+  spokenAgentName,
+} from '../voice/persona-desfechos.util';
+import { fillMissingDynamicVariables } from '../jobs/processors/el-outbound-cron.util';
 import { SecretsService } from '../secrets/secrets.service';
 import { agentLlmProviderMeta } from '../agent-llm-provider/providers';
 
@@ -147,7 +152,7 @@ export class ElevenLabsAgentService {
 
     const dynamicVariablePlaceholders: Record<string, string> = {
       company_name: 'nossa empresa',
-      agent_name: persona.name ?? 'Nina',
+      agent_name: spokenAgentName(persona),
       lead_name: 'olá',
       customer_name: 'cliente',
       support_phone: '',
@@ -170,6 +175,8 @@ export class ElevenLabsAgentService {
       atendente_departamento: departamento,
       telefone_vendedor: departamento === 'COMERCIAL' ? (transferNumber ?? '') : '',
     };
+
+    const desfechos = personaDesfechos(persona.config);
 
     const evaluationCriteria = [
       {
@@ -204,11 +211,15 @@ export class ElevenLabsAgentService {
       },
     ];
 
-    // x-conversation-id é fallback: o servidor prefere o header ao body, pois o
-    // LLM chegou a inventar conversation_id ("current_conversation_id") → 404.
-    const toolHeaders: Record<string, string> = {
-      ...(elWebhookSecret ? { 'x-el-webhook-secret': elWebhookSecret } : {}),
-      'x-conversation-id': '{{system__conversation_id}}',
+    // A ElevenLabs só interpola variáveis dinâmicas no CORPO (dynamic_variable).
+    // Em header o texto "{{system__conversation_id}}" chegava literal e a
+    // ferramenta respondia 404 por não achar a ligação.
+    const toolHeaders: Record<string, string> = elWebhookSecret
+      ? { 'x-el-webhook-secret': elWebhookSecret }
+      : {};
+    const conversationIdProperty = {
+      type: 'string',
+      dynamic_variable: 'system__conversation_id',
     };
 
     // persona.config.kind é o sinal canônico, mas personas mais antigas (ex.:
@@ -227,14 +238,12 @@ export class ElevenLabsAgentService {
       api_schema: {
         url: `${base}/agent-tools/registrar-desfecho-cobranca`,
         method: 'POST',
-        request_headers: {
-          ...toolHeaders,
-          'x-conversation-id': '{{system__conversation_id}}',
-        },
+        request_headers: toolHeaders,
         request_body_schema: {
           type: 'object',
-          required: ['desfecho'],
+          required: ['conversation_id', 'desfecho'],
           properties: {
+            conversation_id: conversationIdProperty,
             desfecho: {
               type: 'string',
               enum: [
@@ -312,7 +321,12 @@ export class ElevenLabsAgentService {
           first_message: firstMessage,
           language: PT_LANGUAGE,
           dynamic_variables: {
-            dynamic_variable_placeholders: dynamicVariablePlaceholders,
+            // Toda {{variavel}} citada no prompt precisa de um padrão.
+            dynamic_variable_placeholders: fillMissingDynamicVariables(
+              dynamicVariablePlaceholders,
+              systemPrompt,
+              firstMessage,
+            ),
           },
           prompt: {
             prompt: systemPrompt,
@@ -503,18 +517,38 @@ export class ElevenLabsAgentService {
                 type: 'webhook',
                 name: 'qualificar_lead',
                 description:
-                  "CHAME ANTES DE DESPEDIR em toda call de discovery (call_purpose=discovery). Registra o lead qualificado no pipeline com fase, sentimento, dor e próxima ação. Use null em campos que não conseguiu confirmar — NUNCA invente dado. Se for DNC, motivo_descarte='dnc' adiciona no bloqueio automático.",
+                  (desfechos.length > 0
+                    ? 'CHAME em TODA ligação, ANTES de se despedir e SEMPRE ANTES de transfer_to_number.'
+                    : 'CHAME ANTES DE DESPEDIR em toda call de discovery (call_purpose=discovery).') +
+                  " Registra o lead qualificado no pipeline com fase, sentimento, dor e próxima ação. Use null em campos que não conseguiu confirmar — NUNCA invente dado. Se for DNC, motivo_descarte='dnc' adiciona no bloqueio automático.",
                 api_schema: {
                   url: `${base}/agent-tools/qualify-lead`,
                   method: 'POST',
-                  request_headers: {
-                    ...toolHeaders,
-                    'x-conversation-id': '{{system__conversation_id}}',
-                  },
+                  request_headers: toolHeaders,
                   request_body_schema: {
                     type: 'object',
-                    required: ['fase_pipeline', 'sentimento'],
+                    required: [
+                      'conversation_id',
+                      'fase_pipeline',
+                      'sentimento',
+                      ...(desfechos.length > 0 ? ['desfecho'] : []),
+                    ],
                     properties: {
+                      conversation_id: conversationIdProperty,
+                      ...(desfechos.length > 0
+                        ? {
+                            desfecho: {
+                              type: 'string',
+                              enum: desfechos.map((d) => d.code),
+                              description: `Resultado da ligação. Se mais de um servir, use o de maior prioridade, nesta ordem: ${[
+                                ...desfechos,
+                              ]
+                                .sort((a, b) => a.prioridade - b.prioridade)
+                                .map((d) => d.code)
+                                .join(', ')}.`,
+                            },
+                          }
+                        : {}),
                       nome: {
                         type: 'string',
                         description: 'Nome completo do lead.',
@@ -620,10 +654,7 @@ export class ElevenLabsAgentService {
                 api_schema: {
                   url: `${base}/agent-tools/registrar-transferencia`,
                   method: 'POST',
-                  request_headers: {
-                    ...toolHeaders,
-                    'x-conversation-id': '{{system__conversation_id}}',
-                  },
+                  request_headers: toolHeaders,
                   request_body_schema: {
                     type: 'object',
                     required: ['conversation_id'],
@@ -645,6 +676,15 @@ export class ElevenLabsAgentService {
                 },
               },
               ...(isCobranca ? [cobrancaTool] : []),
+              // Sem ela o agente não consegue desligar (ver comentário abaixo:
+              // `tools` substitui também as ferramentas de sistema).
+              {
+                type: 'system',
+                name: 'end_call',
+                description:
+                  'Encerra a ligação. Use somente depois de registrar o desfecho e se despedir.',
+                params: { system_tool_type: 'end_call' },
+              },
               // `tools` SUBSTITUI a lista inteira no ElevenLabs, inclusive as ferramentas de
               // sistema (testado: PATCH só com webhooks apaga transfer_to_number, e
               // `built_in_tools` enviado junto é ignorado). Por isso transfer_to_number vai AQUI.

@@ -19,6 +19,8 @@ import {
 import { buildSystemPromptWithGuardrails } from './sdr-guardrails.util';
 import { transferDepartamento } from '../sales-reps/sales-reps.util';
 import { PlaceCallDto } from './dto/place-call.dto';
+import { spokenAgentName } from './persona-desfechos.util';
+import { fillMissingDynamicVariables } from '../jobs/processors/el-outbound-cron.util';
 
 const EL_TIMEOUT_MS = 15_000;
 const PT_BR_LANGUAGE = 'pt-br';
@@ -40,6 +42,7 @@ interface PersonaRow {
   system_prompt: string | null;
   first_message: string | null;
   voice_clone_id: string | null;
+  config: Record<string, unknown> | null;
 }
 
 /**
@@ -106,7 +109,7 @@ export class VoiceElOutboundService {
       throw new BadRequestException('nenhuma persona pinada neste número');
 
     const personaRows = await this.tx.manager.query<PersonaRow[]>(
-      `SELECT elevenlabs_agent_id, name, system_prompt, first_message, voice_clone_id
+      `SELECT elevenlabs_agent_id, name, system_prompt, first_message, voice_clone_id, config
          FROM agent_personas WHERE id = $1 LIMIT 1`,
       [personaId],
     );
@@ -117,8 +120,8 @@ export class VoiceElOutboundService {
         'persona não está sincronizada com EL — sincronize o agente primeiro',
       );
     }
-    const personaName = persona?.name ?? 'Nina';
-    const systemPrompt = `${buildSystemPromptWithGuardrails(persona?.system_prompt, transferDepartamento({ persona: { name: persona?.name } }))}${PT_BR_LANGUAGE_INSTRUCTION}`;
+    const personaName = spokenAgentName(persona ?? {});
+    const systemPrompt = `${buildSystemPromptWithGuardrails(persona?.system_prompt, transferDepartamento({ persona: { name: persona?.name, config: persona?.config } }))}${PT_BR_LANGUAGE_INSTRUCTION}`;
     const firstMessage =
       persona?.first_message ??
       'Oi {{lead_name}}, aqui é {{agent_name}} da {{company_name}}. Esta chamada pode ser gravada. Em que posso ajudar?';
@@ -175,7 +178,12 @@ export class VoiceElOutboundService {
       systemPrompt,
       firstMessage,
       voiceCloneId: persona?.voice_clone_id ?? undefined,
-      dynamicVariables,
+      // Variável citada no prompt e não enviada derruba a conversa.
+      dynamicVariables: fillMissingDynamicVariables(
+        dynamicVariables,
+        systemPrompt,
+        firstMessage,
+      ),
     });
 
     if (res.status >= 500 || timedOut) {

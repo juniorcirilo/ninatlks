@@ -129,6 +129,11 @@ export class CampaignsController {
     return this.campaignsService.listContacts(accountId, id);
   }
 
+  @Get(':id/preview-script')
+  previewScript(@Param('accountId') accountId: string, @Param('id') id: string) {
+    return this.campaignsService.previewScript(accountId, id);
+  }
+
   @Post(':id/export')
   async exportCsv(
     @Param('accountId') accountId: string,

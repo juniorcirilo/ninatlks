@@ -108,6 +108,13 @@ const CENTRAL_COLUMNS = [
   'agents.names AS agent_names',
 ];
 
+/**
+ * Teto de segurança da listagem. As telas (Central, páginas de agente) filtram e
+ * paginam no navegador, então precisam receber a conta inteira — com o teto
+ * antigo de 1000, contatos sumiam das telas. Espelhado em src/lib/central.ts.
+ */
+const CENTRAL_LIST_LIMIT = 10000;
+
 @Injectable({ scope: Scope.REQUEST })
 export class ContactsService {
   constructor(private readonly tx: TenantTxHost) {}
@@ -136,7 +143,7 @@ export class ContactsService {
        ) agents ON true
        WHERE c.account_id = $1 AND c.blocked = false
        ORDER BY c.last_activity_at DESC NULLS LAST
-       LIMIT 1000`,
+       LIMIT ${CENTRAL_LIST_LIMIT}`,
       [accountId],
     );
   }

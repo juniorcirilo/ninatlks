@@ -11,18 +11,22 @@ import {
   PowerOff,
   Power,
   Sparkles,
+  FlaskConical,
 } from "lucide-react";
 import { useAccount } from "@/lib/account-context";
 import {
   fetchCadences,
   upsertCadence,
   deleteCadence,
+  fetchCadenceVariantMetrics,
   TRIGGER_LABEL,
   CHANNEL_LABEL,
   type Cadence,
   type CadenceChannel,
   type CadenceTriggerEvent,
   type CadenceStep,
+  type CadenceStepVariant,
+  type CadenceVariantMetric,
 } from "@/lib/cadences";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -313,6 +317,14 @@ function CadenceForm({
       : [{ offset_hours: 24, channel: "voice" }],
   );
   const [saving, setSaving] = useState(false);
+  const [variantMetrics, setVariantMetrics] = useState<CadenceVariantMetric[]>([]);
+
+  useEffect(() => {
+    if (!accountId || !initial?.id) return;
+    fetchCadenceVariantMetrics(accountId, initial.id)
+      .then(setVariantMetrics)
+      .catch(() => {});
+  }, [accountId, initial?.id]);
 
   function updateStep(i: number, patch: Partial<CadenceStep>) {
     setSteps((arr) => arr.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
@@ -431,6 +443,7 @@ function CadenceForm({
                 onChange={(patch) => updateStep(i, patch)}
                 onRemove={() => removeStep(i)}
                 index={i}
+                metrics={variantMetrics.filter((m) => m.step_index === i)}
               />
             ))}
             {steps.length === 0 && (
@@ -464,12 +477,45 @@ function StepEditor({
   onChange,
   onRemove,
   index,
+  metrics,
 }: {
   step: CadenceStep;
   onChange: (patch: Partial<CadenceStep>) => void;
   onRemove: () => void;
   index: number;
+  metrics: CadenceVariantMetric[];
 }) {
+  const abEnabled = !!step.variants && step.variants.length > 0;
+
+  function toggleAb(on: boolean) {
+    if (on) {
+      onChange({
+        variants: [
+          { key: "A", message: step.message ?? "" },
+          { key: "B", message: "" },
+        ],
+      });
+    } else {
+      onChange({ message: step.variants?.[0]?.message ?? step.message ?? "", variants: undefined });
+    }
+  }
+
+  function updateVariant(vi: number, patch: Partial<CadenceStepVariant>) {
+    onChange({
+      variants: (step.variants ?? []).map((v, idx) => (idx === vi ? { ...v, ...patch } : v)),
+    });
+  }
+
+  function addVariant() {
+    const nextKey = String.fromCharCode(65 + (step.variants?.length ?? 0));
+    onChange({ variants: [...(step.variants ?? []), { key: nextKey, message: "" }] });
+  }
+
+  function removeVariant(vi: number) {
+    const remaining = (step.variants ?? []).filter((_, idx) => idx !== vi);
+    if (remaining.length < 2) return;
+    onChange({ variants: remaining });
+  }
   return (
     <div className="rounded-lg border border-foreground/[0.06] bg-foreground/[0.02] p-3">
       <div className="mb-2 flex items-center justify-between">
@@ -520,17 +566,81 @@ function StepEditor({
       </p>
       {step.channel === "whatsapp" && (
         <div className="mt-2">
-          <label className="block text-[10px] text-muted-foreground">Mensagem</label>
-          <Textarea
-            value={step.message ?? ""}
-            onChange={(e) => onChange({ message: e.target.value })}
-            rows={3}
-            placeholder="Oi {{nome}}, tudo bem? Passando pra lembrar sobre..."
-            className="text-xs"
-          />
-          <p className="mt-1 text-[10px] text-muted-foreground">
-            Use {"{{nome}}"} e outras variáveis do contato entre chaves duplas.
-          </p>
+          <div className="mb-1.5 flex items-center justify-between">
+            <label className="block text-[10px] text-muted-foreground">Mensagem</label>
+            <button
+              type="button"
+              onClick={() => toggleAb(!abEnabled)}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] ring-1",
+                abEnabled
+                  ? "bg-cyan-500/15 text-cyan-300 ring-cyan-500/20"
+                  : "text-muted-foreground ring-foreground/[0.08] hover:text-slate-200",
+              )}
+            >
+              <FlaskConical className="h-3 w-3" />
+              Testar A/B
+            </button>
+          </div>
+
+          {!abEnabled ? (
+            <>
+              <Textarea
+                value={step.message ?? ""}
+                onChange={(e) => onChange({ message: e.target.value })}
+                rows={3}
+                placeholder="Oi {{nome}}, tudo bem? Passando pra lembrar sobre..."
+                className="text-xs"
+              />
+              <p className="mt-1 text-[10px] text-muted-foreground">
+                Use {"{{nome}}"} e outras variáveis do contato entre chaves duplas.
+              </p>
+            </>
+          ) : (
+            <div className="space-y-2">
+              {(step.variants ?? []).map((v, vi) => {
+                const m = metrics.find((x) => x.variant_key === v.key);
+                return (
+                  <div key={vi} className="rounded-md border border-foreground/[0.06] p-2">
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-[10px] font-medium text-cyan-300">Variante {v.key}</span>
+                      <div className="flex items-center gap-2">
+                        {m && (
+                          <span className="text-[10px] text-muted-foreground">
+                            {m.sent} enviada(s){m.failed > 0 ? ` · ${m.failed} falhou(aram)` : ""}
+                          </span>
+                        )}
+                        {(step.variants?.length ?? 0) > 2 && (
+                          <button
+                            type="button"
+                            onClick={() => removeVariant(vi)}
+                            className="rounded-md p-0.5 text-rose-400/70 hover:bg-rose-500/10 hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <Textarea
+                      value={v.message}
+                      onChange={(e) => updateVariant(vi, { message: e.target.value })}
+                      rows={2}
+                      placeholder={`Variante ${v.key} da mensagem`}
+                      className="text-xs"
+                    />
+                  </div>
+                );
+              })}
+              <Button size="sm" variant="ghost" onClick={addVariant} className="h-6 gap-1 text-[10px]">
+                <Plus className="h-3 w-3" />
+                Adicionar variante
+              </Button>
+              <p className="text-[10px] text-muted-foreground">
+                A cada envio, a Nina sorteia uma das variantes com a mesma chance. Use {"{{nome}}"} e
+                outras variáveis do contato entre chaves duplas.
+              </p>
+            </div>
+          )}
         </div>
       )}
     </div>

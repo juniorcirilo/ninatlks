@@ -19,6 +19,12 @@ import {
 } from './dto/agent-tools.dto';
 import { GoogleCalendarService } from '../google-calendar/google-calendar.service';
 import { MeetingNotificationsService } from '../meeting-notifications/meeting-notifications.service';
+import { WaSendService } from '../whatsapp/wa-send.service';
+import {
+  chooseDesfecho,
+  personaDesfechos,
+  type PersonaDesfecho,
+} from '../voice/persona-desfechos.util';
 
 export interface ToolResponse {
   status: number;
@@ -35,6 +41,21 @@ function fail(
 ): ToolResponse {
   return { status, body: { ok: false, error, ...extra } };
 }
+
+const TRANSFER_KIND_LABEL: Record<string, string> = {
+  sdr: 'prospecção',
+  cobranca: 'cobrança',
+  pos_venda: 'pós-venda',
+  retencao: 'retenção',
+  custom: 'atendimento',
+};
+
+const TRANSFER_REASON_LABEL: Record<string, string> = {
+  solicitou_humano: 'cliente pediu para falar com um atendente',
+  reclamacao: 'reclamação',
+  negociacao_complexa: 'negociação que precisa de alçada',
+  wrong_number: 'número errado',
+};
 
 function formatPtBr(d: Date): string {
   return new Intl.DateTimeFormat('pt-BR', {
@@ -153,6 +174,7 @@ export class AgentToolsService {
     private readonly dataSource: DataSource,
     private readonly meetingNotifications: MeetingNotificationsService,
     private readonly googleCalendar: GoogleCalendarService,
+    private readonly waSend: WaSendService,
   ) {}
 
   async confirmMeeting(dto: ConfirmMeetingDto): Promise<ToolResponse> {
@@ -449,9 +471,12 @@ export class AgentToolsService {
         to_number: string | null;
         direction: string | null;
         metadata: Record<string, unknown> | null;
+        persona_id: string | null;
+        classification: Record<string, unknown> | null;
       }[]
     >(
-      `SELECT id, account_id, conversation_id, from_number, to_number, direction, metadata
+      `SELECT id, account_id, conversation_id, from_number, to_number, direction, metadata,
+              persona_id, classification
        FROM voice_calls WHERE source_id = $1 LIMIT 1`,
       [conversationId],
     );
@@ -466,7 +491,9 @@ export class AgentToolsService {
     const contactId = await resolveContactIdFromCall(this.dataSource, call);
     if (!contactId) return fail('could not resolve contact', 500);
 
-    const category = FASE_TO_CATEGORY[fasePipeline] ?? 'other';
+    const desfecho = await this.resolveDesfecho(call, dto.desfecho);
+    const category =
+      desfecho?.categoria ?? FASE_TO_CATEGORY[fasePipeline] ?? 'other';
     const stageInfo = STAGE_BY_CATEGORY[category];
     const stageId = await resolveStageIdByName(
       this.dataSource,
@@ -554,6 +581,9 @@ export class AgentToolsService {
     const classification = {
       source: 'agent_tool',
       category,
+      ...(desfecho
+        ? { desfecho: desfecho.code, desfecho_label: desfecho.label }
+        : {}),
       fase_pipeline: fasePipeline,
       interesse: stringOrNull(dto.interesse),
       sentimento,
@@ -564,7 +594,10 @@ export class AgentToolsService {
       briefing,
       classified_at: new Date().toISOString(),
     };
-    const summary = this.composeSummary(dto, briefing);
+    const baseSummary = this.composeSummary(dto, briefing);
+    const summary = desfecho
+      ? `Desfecho: ${desfecho.label} · ${baseSummary}`.slice(0, 500)
+      : baseSummary;
 
     await this.dataSource.query(
       `UPDATE voice_calls SET
@@ -593,12 +626,33 @@ export class AgentToolsService {
       );
     }
 
-    if (dto.motivo_descarte === 'dnc' && stringOrNull(dto.telefone)) {
+    const campaignContactId = call.metadata?.campaign_contact_id as
+      | string
+      | undefined;
+    if (desfecho && campaignContactId) {
       await this.dataSource.query(
-        `INSERT INTO dnc_list (account_id, phone_number, reason, source, notes, created_at, registered_at)
-         VALUES ($1, $2, 'agent_dnc_request', 'agent-tool-qualify-lead', $3, now(), now())`,
-        [call.account_id, dto.telefone!.trim(), stringOrNull(dto.observacao)],
+        `UPDATE voice_campaign_contacts
+            SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('desfecho', $2::text),
+                updated_at = now()
+          WHERE id = $1`,
+        [campaignContactId, desfecho.code],
       );
+    }
+
+    if (dto.motivo_descarte === 'dnc' || desfecho?.bloquear) {
+      // Bloqueia o número da própria ligação: depender de o agente informar o
+      // telefone deixava o pedido de "não ligar mais" sem efeito.
+      const leadPhone =
+        (call.direction === 'inbound' ? call.from_number : call.to_number) ||
+        stringOrNull(dto.telefone);
+      if (leadPhone) {
+        await this.dataSource.query(
+          `INSERT INTO dnc_list (account_id, phone_number, reason, source, notes, created_at, registered_at)
+           VALUES ($1, $2, 'agent_dnc_request', 'agent-tool-qualify-lead', $3, now(), now())
+           ON CONFLICT (account_id, phone_number) DO NOTHING`,
+          [call.account_id, leadPhone.trim(), stringOrNull(dto.observacao)],
+        );
+      }
     }
 
     this.logger.log(
@@ -618,6 +672,39 @@ export class AgentToolsService {
       score,
       confirmation_message: mensagem,
     });
+  }
+
+  /**
+   * Desfecho próprio do agente para esta ligação, respeitando a prioridade em
+   * relação ao que já foi registrado. Código desconhecido é ignorado (vale a
+   * classificação por fase_pipeline) — nunca derruba o registro do lead.
+   */
+  private async resolveDesfecho(
+    call: {
+      id: string;
+      persona_id: string | null;
+      classification: Record<string, unknown> | null;
+    },
+    code: string | undefined,
+  ): Promise<PersonaDesfecho | null> {
+    if (!call.persona_id) return null;
+    const rows = await this.dataSource.query<
+      { config: Record<string, unknown> | null }[]
+    >(`SELECT config FROM agent_personas WHERE id = $1 LIMIT 1`, [
+      call.persona_id,
+    ]);
+    const list = personaDesfechos(rows[0]?.config);
+    const previous = list.find(
+      (d) => d.code === call.classification?.desfecho,
+    );
+    const incoming = list.find((d) => d.code === stringOrNull(code));
+    if (!incoming) {
+      if (code && list.length > 0) {
+        this.logger.warn(`call=${call.id} desfecho desconhecido: ${code}`);
+      }
+      return previous ?? null;
+    }
+    return chooseDesfecho(previous, incoming);
   }
 
   private composeFit(dto: QualifyLeadDto): string | null {
@@ -1167,10 +1254,17 @@ export class AgentToolsService {
       return ok({ friendly_message: 'Transferindo para um atendente. Um momento.' });
     }
 
-    // Busca o número de transferência configurado na campanha
+    // Destino já resolvido no disparo (voice-campaign-dispatch.processor.ts)
+    // — o mesmo número usado no transfer_to_number do agente. Só cai no
+    // legado (número da campanha) pra ligações que não passaram por aquele
+    // disparador (ex.: follow-up de cadência, ligação avulsa).
+    const metaTransferPhone = call.metadata?.transfer_phone as
+      | string
+      | null
+      | undefined;
     const campaignId = call.metadata?.campaign_id as string | undefined;
-    let transferTarget: string | null = null;
-    if (campaignId) {
+    let transferTarget: string | null = metaTransferPhone ?? null;
+    if (!transferTarget && campaignId) {
       const campRows = await this.dataSource.query<
         { escalation_target_number: string | null }[]
       >(
@@ -1196,11 +1290,69 @@ export class AgentToolsService {
       `registrarTransferencia call=${call.id} target=${transferTarget ?? 'desconhecido'} reason=${escalationReason}`,
     );
 
+    if (transferTarget) {
+      void this.sendWarmTransferNotice(call, transferTarget, escalationReason);
+    }
+
     const friendlyMessage = transferTarget
       ? `Transferindo para ${transferTarget}. Um momento, por favor.`
       : 'Transferindo para um atendente humano. Um momento, por favor.';
 
     return ok({ transfer_target: transferTarget, friendly_message: friendlyMessage });
+  }
+
+  /**
+   * Transferência morna: como o transfer_to_number do agente é 'blind'
+   * (conference derruba a ligação — ver comentário em
+   * elevenlabs-agent.service.ts), o jeito seguro de dar contexto ao humano
+   * antes da chamada cair no telefone dele é por outro canal — manda um
+   * WhatsApp de aviso com o resumo que já temos no momento da transferência
+   * (nome do lead, empresa, tipo de campanha, motivo), sem esperar a
+   * classificação pós-chamada. Best-effort: nunca derruba a transferência.
+   */
+  private async sendWarmTransferNotice(
+    call: { id: string; metadata: Record<string, unknown> | null },
+    transferPhone: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      const accountRows = await this.dataSource.query<
+        { account_id: string }[]
+      >(`SELECT account_id FROM voice_calls WHERE id = $1 LIMIT 1`, [call.id]);
+      const accountId = accountRows[0]?.account_id;
+      if (!accountId) return;
+
+      const channelRows = await this.dataSource.query<{ id: string }[]>(
+        `SELECT id FROM public.channels
+          WHERE account_id = $1 AND channel_type = 'whatsapp' AND enabled = true
+            AND (config ->> 'wa_status') = 'connected'
+          ORDER BY created_at ASC LIMIT 1`,
+        [accountId],
+      );
+      const channelId = channelRows[0]?.id;
+      if (!channelId) return;
+
+      const leadName = (call.metadata?.lead_name as string | null) || 'cliente sem nome';
+      const companyName = call.metadata?.company_name as string | null;
+      const campaignKind = call.metadata?.campaign_kind as string | null;
+      const kindLabel =
+        TRANSFER_KIND_LABEL[campaignKind ?? ''] ?? 'ligação';
+
+      const lines = [
+        `Transferência de ${kindLabel} chegando agora: ${leadName}${companyName ? ` (${companyName})` : ''}.`,
+        `Motivo: ${TRANSFER_REASON_LABEL[reason] ?? reason}.`,
+      ];
+
+      await this.waSend.sendText({
+        channelId,
+        number: transferPhone,
+        text: lines.join('\n'),
+      });
+    } catch (err) {
+      this.logger.warn(
+        `aviso de transferência morna falhou call=${call.id}: ${(err as Error).message}`,
+      );
+    }
   }
 }
 

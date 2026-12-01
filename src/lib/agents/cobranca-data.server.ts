@@ -26,6 +26,7 @@ export interface CobrancaRow {
   companyId: string | null;
   razaoSocial: string | null;
   nomeFantasia: string | null;
+  pagoConfirmadoEm: string | null;
 }
 
 /**
@@ -62,6 +63,7 @@ export async function fetchCobrancaTitulos(userId: string, accountId: string): P
     nome_fantasia: string | null;
     vendedor_nome_erp: string | null;
     vendedor_resolved_nome: string | null;
+    pago_confirmado_em: string | null;
   }>(
     userId,
     accountId,
@@ -70,7 +72,8 @@ export async function fetchCobrancaTitulos(userId: string, accountId: string): P
             t.dias_em_atraso, t.valor_original_parcela, t.valor_ja_pago,
             t.valor_devedor_saldo, t.status_titulo, t.numero_pedido,
             co.id AS company_id, co.razao_social, co.nome_fantasia, co.vendedor_nome_erp,
-            coalesce(p.display_name, p.name, p.email) AS vendedor_resolved_nome
+            coalesce(p.display_name, p.name, p.email) AS vendedor_resolved_nome,
+            t.pago_confirmado_em
        FROM public.cobranca_titulos t
        JOIN public.contacts c ON c.id = t.contact_id
        LEFT JOIN public.companies co ON co.id = c.company_id
@@ -111,5 +114,6 @@ export async function fetchCobrancaTitulos(userId: string, accountId: string): P
     // quem sincroniza por essa fonte.
     razaoSocial: r.razao_social ?? r.name,
     nomeFantasia: r.nome_fantasia,
+    pagoConfirmadoEm: r.pago_confirmado_em,
   }));
 }

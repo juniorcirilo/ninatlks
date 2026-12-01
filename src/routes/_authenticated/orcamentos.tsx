@@ -17,6 +17,7 @@ import {
   Flag,
   ExternalLink,
   RefreshCw,
+  CheckCircle2,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { StatCard } from "@/components/layout/StatCard";
@@ -73,6 +74,7 @@ import {
   updateErpQuote,
   deleteErpQuote,
   truncateQuotes,
+  confirmErpQuoteApproval,
   type QuoteRow,
   type ErpQuoteRow,
 } from "@/lib/agents/quotes.functions";
@@ -243,12 +245,14 @@ function ErpQuotesTab({ accountId }: { accountId: string | null }) {
   const fnList = useServerFn(listSofiaErpQuotes);
   const fnUpdate = useServerFn(updateErpQuote);
   const fnDelete = useServerFn(deleteErpQuote);
+  const fnConfirmApproval = useServerFn(confirmErpQuoteApproval);
   const { prefs, update } = useTablePrefs("orcamentos_erp", ERP_DEFAULT_COLUMNS);
 
   const [quotes, setQuotes] = useState<ErpQuoteRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<ErpQuoteRow | null>(null);
   const [deleting, setDeleting] = useState<ErpQuoteRow | null>(null);
+  const [confirmingApproval, setConfirmingApproval] = useState<ErpQuoteRow | null>(null);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [sourceId, setSourceId] = useState<string | null>(null);
@@ -461,6 +465,23 @@ function ErpQuotesTab({ accountId }: { accountId: string | null }) {
     }
   }
 
+  async function handleConfirmApproval() {
+    if (!accountId || !confirmingApproval) return;
+    setBusy(true);
+    try {
+      const result = await fnConfirmApproval({ data: { accountId, orcamentoId: confirmingApproval.id } });
+      toast.success(
+        `Aprovação confirmada. ${result.campaign_contacts_canceled ?? 0} contato(s) de campanha e ${result.cadences_canceled ?? 0} etapa(s) de cadência cancelados.`,
+      );
+      setConfirmingApproval(null);
+      load();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Falha ao confirmar aprovação");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (loading) {
     return (
       <div className="flex h-[40vh] items-center justify-center">
@@ -592,7 +613,9 @@ function ErpQuotesTab({ accountId }: { accountId: string | null }) {
                   )}
                   {col("status") && (
                     <TableCell className="py-3">
-                      {q.statusOrcamento ? (
+                      {q.aprovadoConfirmadoEm ? (
+                        <Badge className="text-[10px] bg-emerald-600 hover:bg-emerald-600">Aprovado (confirmado)</Badge>
+                      ) : q.statusOrcamento ? (
                         <Badge variant="secondary" className="text-[10px]">
                           {q.statusOrcamento}
                         </Badge>
@@ -616,6 +639,17 @@ function ErpQuotesTab({ accountId }: { accountId: string | null }) {
                       <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditing(q)} title="Editar">
                         <Pencil className="h-3.5 w-3.5" />
                       </Button>
+                      {!q.aprovadoConfirmadoEm && (
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-emerald-600 hover:text-emerald-600"
+                          onClick={() => setConfirmingApproval(q)}
+                          title="Confirmar aprovação (cancela o follow-up deste orçamento)"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
                       <Button
                         variant="ghost"
                         size="icon"
@@ -684,6 +718,34 @@ function ErpQuotesTab({ accountId }: { accountId: string | null }) {
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Excluir"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={Boolean(confirmingApproval)} onOpenChange={(o) => !o && setConfirmingApproval(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Confirmar aprovação de "{confirmingApproval?.customerName ?? "contato sem nome"}"?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              Marca este orçamento como aprovado e cancela na hora os contatos de campanha de orçamento
+              ainda não discados e os próximos passos de cadência deste cliente — ele deixa de receber
+              ligação de follow-up sobre este orçamento.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(e) => {
+                e.preventDefault();
+                handleConfirmApproval();
+              }}
+              disabled={busy}
+              className="bg-emerald-600 text-white hover:bg-emerald-600/90"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Confirmar aprovação"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

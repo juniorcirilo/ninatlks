@@ -153,6 +153,37 @@ export const deleteErpQuote = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/**
+ * Confirma manualmente que o orçamento foi aprovado — enquanto o ERP não
+ * manda esse evento de volta sozinho, é assim que o operador evita que a
+ * régua de follow-up de orçamento continue ligando para quem já aprovou.
+ * Cancela na hora os contatos de campanha de orçamento ainda não discados e
+ * os próximos passos de cadência pendentes deste cliente (função
+ * `orcamento_confirm_aprovacao`, SECURITY DEFINER).
+ */
+export const confirmErpQuoteApproval = createServerFn({ method: "POST" })
+  .middleware([requireSessionAuth])
+  .inputValidator((d) =>
+    z.object({ accountId: z.string().uuid().optional(), orcamentoId: z.string().uuid() }).parse(d),
+  )
+  .handler(async ({ data, context }) => {
+    const accountId = requireAccountId(context);
+    const rows = await query<{
+      orcamento_confirm_aprovacao: {
+        ok: boolean;
+        reason?: string;
+        campaign_contacts_canceled?: number;
+        cadences_canceled?: number;
+      };
+    }>(
+      `SELECT public.orcamento_confirm_aprovacao($1, $2, $3) AS orcamento_confirm_aprovacao`,
+      [accountId, data.orcamentoId, context.userId],
+    );
+    const result = rows[0]?.orcamento_confirm_aprovacao;
+    if (!result?.ok) throw new Error("Orçamento não encontrado");
+    return result;
+  });
+
 /** Bytes do PDF salvo para um orçamento, para download na tela. */
 export const downloadQuotePdf = createServerFn({ method: "GET" })
   .middleware([requireSessionAuth])

@@ -15,6 +15,7 @@ import {
   Flag,
   RefreshCw,
   Download,
+  CheckCircle2,
 } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
@@ -73,6 +74,7 @@ import {
   updateCobrancaContact,
   deleteCobrancaTitulo,
   truncateCobrancaTitulos,
+  confirmCobrancaPayment,
   type CobrancaRow,
 } from "@/lib/agents/cobranca.functions";
 import { analyzeCobrancas, type CobrancaAnalysis } from "@/lib/agents/cobranca-insights.functions";
@@ -196,12 +198,14 @@ function CobrancaErpTab({ accountId }: { accountId: string | null }) {
   const fnUpdate = useServerFn(updateCobrancaContact);
   const fnDelete = useServerFn(deleteCobrancaTitulo);
   const fnTruncate = useServerFn(truncateCobrancaTitulos);
+  const fnConfirmPayment = useServerFn(confirmCobrancaPayment);
   const { prefs, update } = useTablePrefs("cobrancas_erp", CB_DEFAULT_COLUMNS);
 
   const [titulos, setTitulos] = useState<CobrancaRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<CobrancaRow | null>(null);
   const [deleting, setDeleting] = useState<CobrancaRow | null>(null);
+  const [confirmingPayment, setConfirmingPayment] = useState<CobrancaRow | null>(null);
   const [confirmTruncate, setConfirmTruncate] = useState(false);
   const [truncating, setTruncating] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -421,6 +425,23 @@ function CobrancaErpTab({ accountId }: { accountId: string | null }) {
     }
   }
 
+  async function handleConfirmPayment() {
+    if (!accountId || !confirmingPayment) return;
+    setBusy(true);
+    try {
+      const result = await fnConfirmPayment({ data: { accountId, tituloId: confirmingPayment.id } });
+      toast.success(
+        `Pagamento confirmado. ${result.campaign_contacts_canceled ?? 0} contato(s) de campanha e ${result.cadences_canceled ?? 0} etapa(s) de cadência cancelados.`,
+      );
+      setConfirmingPayment(null);
+      load();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Falha ao confirmar pagamento");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleTruncate() {
     if (!accountId || truncating) return;
     setTruncating(true);
@@ -566,7 +587,9 @@ function CobrancaErpTab({ accountId }: { accountId: string | null }) {
                         )}
                         {col("status") && (
                           <TableCell className="py-3">
-                            {t.statusTitulo ? (
+                            {t.pagoConfirmadoEm ? (
+                              <Badge className="text-[10px] bg-emerald-600 hover:bg-emerald-600">Pago (confirmado)</Badge>
+                            ) : t.statusTitulo ? (
                               <Badge variant="secondary" className="text-[10px]">
                                 {t.statusTitulo}
                               </Badge>
@@ -638,6 +661,17 @@ function CobrancaErpTab({ accountId }: { accountId: string | null }) {
                             <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditing(t)} title="Editar">
                               <Pencil className="h-3.5 w-3.5" />
                             </Button>
+                            {!t.pagoConfirmadoEm && (
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 text-emerald-600 hover:text-emerald-600"
+                                onClick={() => setConfirmingPayment(t)}
+                                title="Confirmar pagamento (cancela a cobrança deste cliente)"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                              </Button>
+                            )}
                             <Button
                               variant="ghost"
                               size="icon"
@@ -709,6 +743,34 @@ function CobrancaErpTab({ accountId }: { accountId: string | null }) {
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Excluir"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={Boolean(confirmingPayment)} onOpenChange={(o) => !o && setConfirmingPayment(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Confirmar pagamento de "{confirmingPayment?.customerName ?? "contato sem nome"}"?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              Marca este título como pago e cancela na hora os contatos de campanha de cobrança ainda não
+              discados e os próximos passos de cadência deste cliente — ele deixa de receber ligação de
+              cobrança sobre este título.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(e) => {
+                e.preventDefault();
+                handleConfirmPayment();
+              }}
+              disabled={busy}
+              className="bg-emerald-600 text-white hover:bg-emerald-600/90"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Confirmar pagamento"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

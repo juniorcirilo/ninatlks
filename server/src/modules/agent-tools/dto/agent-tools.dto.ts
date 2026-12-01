@@ -98,6 +98,11 @@ export class QualifyLeadDto {
   @IsString()
   interesse?: string;
 
+  /** Código próprio do agente (agent_personas.config.desfechos), se houver. */
+  @IsOptional()
+  @IsString()
+  desfecho?: string;
+
   @IsString()
   fase_pipeline!: string;
 

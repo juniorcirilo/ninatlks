@@ -76,6 +76,30 @@ export class CadencesService {
     );
   }
 
+  /** Métrica por step/variante (A/B testing, auditoria 2026-11-11 item
+   * DEPOIS #11) — envios bem-sucedidos vs. falhos de cada variante de
+   * WhatsApp, pra tela de /follow-ups decidir qual mensagem converte mais
+   * em entrega. Não mede resposta/conversão do lead (fora de escopo aqui;
+   * precisaria de um modelo de atribuição próprio), só se a variante foi
+   * entregue. */
+  async variantMetrics(
+    accountId: string,
+    cadenceId: string,
+  ): Promise<
+    { step_index: number; variant_key: string; sent: number; failed: number }[]
+  > {
+    return this.tx.manager.query(
+      `SELECT step_index, variant_key,
+              count(*) filter (where outcome = 'sent')::int AS sent,
+              count(*) filter (where outcome = 'failed')::int AS failed
+         FROM public.cadence_step_variant_log
+        WHERE cadence_id = $1 AND account_id = $2
+        GROUP BY step_index, variant_key
+        ORDER BY step_index, variant_key`,
+      [cadenceId, accountId],
+    );
+  }
+
   async enroll(cadenceId: string, contactId: string): Promise<string> {
     const rows = await this.tx.manager.query<
       { cadence_enroll_contact: string }[]

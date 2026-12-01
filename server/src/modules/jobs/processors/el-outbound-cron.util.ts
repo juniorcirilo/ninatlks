@@ -16,6 +16,7 @@ export interface PersonaRow {
   name: string | null;
   system_prompt: string | null;
   voice_clone_id: string | null;
+  config?: Record<string, unknown> | null;
 }
 
 /**
@@ -58,6 +59,12 @@ export async function resolveOutboundPhoneAndPersona(
   const persona = personaRows[0];
   if (!persona?.elevenlabs_agent_id)
     throw new Error('persona not synced with EL');
+
+  // A função agent_persona_get_outbound_info não devolve config.
+  const configRows = await dataSource.query<
+    { config: Record<string, unknown> | null }[]
+  >(`SELECT config FROM agent_personas WHERE id = $1 LIMIT 1`, [personaId]);
+  persona.config = configRows[0]?.config ?? null;
 
   return { phone, personaId, persona };
 }

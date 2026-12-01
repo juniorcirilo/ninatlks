@@ -16,6 +16,12 @@ import {
   buildFollowupSystemPrompt,
 } from './el-outbound-cron.util';
 import {
+  buildDesfechosPromptBlock,
+  personaDesfechos,
+  spokenAgentName,
+} from '../../voice/persona-desfechos.util';
+import { leadFirstName, tempoSemComprar } from '../../voice/lead-vars.util';
+import {
   DEFAULT_ALLOWED_HOURS_LOCAL,
   DEFAULT_MAX_ATTEMPTS_PER_DAY,
   DEFAULT_MIN_MINUTES_BETWEEN_ATTEMPTS,
@@ -160,6 +166,11 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
          JOIN voice_campaigns vc ON vc.id = vcc.campaign_id
          LEFT JOIN contacts c ON c.id = vcc.contact_id
          LEFT JOIN company_settings cs ON cs.account_id = vcc.account_id
+         LEFT JOIN LATERAL (
+           SELECT max(t.valor_devedor_saldo) AS max_valor
+             FROM public.cobranca_titulos t
+            WHERE t.contact_id = vcc.contact_id AND t.account_id = vcc.account_id
+         ) cob ON vc.campaign_kind = 'cobranca'
         WHERE vcc.status = 'queued' AND vcc.dispatch_after <= now()
           -- No WHERE, não em memória depois do LIMIT: criar campanha já insere
           -- todo mundo 'queued' com dispatch_after = now() antes de alguém
@@ -169,7 +180,15 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
           -- dispatch_after deles, porque são descartados antes de qualquer
           -- update. Efeito: nenhuma campanha em execução voltava a discar.
           AND vc.status = 'running'
-        ORDER BY vcc.dispatch_after ASC
+          -- Prioridade dentro do lote de 20/min: cobrança pelo maior saldo
+          -- devedor, demais campanhas pelo score do lead — sem isso a fila
+          -- era pura FIFO por dispatch_after, e um cliente de R$50 discava
+          -- antes de um de R$50.000 só por ter entrado primeiro na lista.
+          -- Não starva ninguém: é só a ordem dentro do lote de cada tick, o
+          -- WHERE continua igual e quem não entrar agora tenta no próximo.
+        ORDER BY
+          (CASE WHEN vc.campaign_kind = 'cobranca' THEN coalesce(cob.max_valor, 0) ELSE coalesce(c.score, 0) END) DESC,
+          vcc.dispatch_after ASC
         LIMIT $1`,
       [DISPATCH_BATCH],
     );
@@ -223,6 +242,45 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
       }
 
       for (const row of take) {
+        // Cobrança tem prioridade sobre qualquer outra campanha viva do
+        // mesmo cliente — inadimplente não recebe oferta comercial enquanto
+        // está sendo cobrado. 'cobranca' nunca é bloqueada por este check.
+        if (row.campaign_campaign_kind !== 'cobranca') {
+          const blockedByCollection = await this.checkCampaignCollision(row);
+          if (blockedByCollection) {
+            await this.logAttempt(row, 'blocked_collection_priority');
+            await this.dataSource.query(
+              `UPDATE voice_campaign_contacts
+                  SET dispatch_after = $2, last_error = $3
+                WHERE id = $1`,
+              [
+                row.id,
+                new Date(Date.now() + 6 * 60 * 60 * 1000),
+                'Cliente em campanha de cobrança ativa — prospecção pausada',
+              ],
+            );
+            skipped++;
+            continue;
+          }
+
+          const emConferencia = await this.checkOrcamentoEmConferencia(row);
+          if (emConferencia) {
+            await this.logAttempt(row, 'blocked_orcamento_em_conferencia');
+            await this.dataSource.query(
+              `UPDATE voice_campaign_contacts
+                  SET dispatch_after = $2, last_error = $3
+                WHERE id = $1`,
+              [
+                row.id,
+                new Date(Date.now() + 12 * 60 * 60 * 1000),
+                'Orçamento em conferência — aguardando revisão antes de ligar',
+              ],
+            );
+            skipped++;
+            continue;
+          }
+        }
+
         const compliance = await this.checkCompliance(row);
         if (!compliance.allowed) {
           await this.logAttempt(row, `blocked_${compliance.reason}`);
@@ -302,6 +360,54 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
       `voice-campaign-dispatch complete: scanned=${pending.length} dispatched=${dispatched} skipped=${skipped}`,
     );
     return { dispatched, skipped, scanned: pending.length };
+  }
+
+  /**
+   * true se este contato já tem uma linha ativa (ainda não terminal) em
+   * outra campanha de `campaign_kind = 'cobranca'` da mesma conta — nesse
+   * caso a campanha atual (não-cobrança) deve esperar.
+   */
+  private async checkCampaignCollision(row: PendingRow): Promise<boolean> {
+    const rows = await this.dataSource.query<{ count: string }[]>(
+      `SELECT count(*) FROM voice_campaign_contacts vcc
+         JOIN voice_campaigns vc ON vc.id = vcc.campaign_id
+        WHERE vcc.contact_id = $1
+          AND vcc.account_id = $2
+          AND vc.campaign_kind = 'cobranca'
+          AND vcc.status NOT IN ('completed', 'failed', 'canceled')`,
+      [row.contact_id, row.account_id],
+    );
+    return parseInt(rows[0]?.count ?? '0', 10) > 0;
+  }
+
+  /**
+   * true se esta é uma campanha de orçamento (source_list ligado a uma
+   * persona com document_kind='orcamento') e o orçamento mais recente deste
+   * contato ainda está em conferência interna (status_orcamento contém
+   * "confer...", sem acento importar) — a empresa ainda está revisando, não
+   * faz sentido ligar perguntando se ele vai aprovar algo que nem chegou a
+   * ele formalmente ainda.
+   */
+  private async checkOrcamentoEmConferencia(row: PendingRow): Promise<boolean> {
+    const rows = await this.dataSource.query<{ blocked: boolean }[]>(
+      `SELECT (
+         exists (
+           SELECT 1 FROM public.voice_campaigns vc
+           JOIN public.contact_lists cl ON cl.id = vc.source_list_id
+           JOIN public.agent_personas ap ON cl.external_key = 'agent:' || ap.id::text
+           WHERE vc.id = $1 AND ap.account_id = $2 AND ap.document_kind = 'orcamento'
+         )
+         AND exists (
+           SELECT 1 FROM public.orcamentos_erp o
+            WHERE o.contact_id = $3 AND o.account_id = $2
+              AND o.aprovado_confirmado_em IS NULL
+              AND o.status_orcamento IS NOT NULL
+              AND lower(o.status_orcamento) LIKE '%confer%'
+         )
+       ) AS blocked`,
+      [row.campaign_id, row.account_id, row.contact_id],
+    );
+    return rows[0]?.blocked === true;
   }
 
   private async checkCompliance(
@@ -659,6 +765,27 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
       config: persona.config,
     });
 
+    // Grava o destino de transferência JÁ RESOLVIDO (o mesmo que vai pro
+    // transfer_to_number do agente via telefone_atendente) na ligação — é o
+    // que registrarTransferencia (agent-tools.service.ts) lê pra mandar o
+    // aviso de transferência morna por WhatsApp pro atendente certo, sem
+    // precisar re-resolver vendedor/atendente padrão numa segunda consulta
+    // que poderia divergir se algo mudou entre o disparo e a ligação em si.
+    await this.dataSource.query(
+      `UPDATE voice_calls
+          SET metadata = coalesce(metadata, '{}'::jsonb) || $2::jsonb
+        WHERE id = $1`,
+      [
+        voiceCallId,
+        JSON.stringify({
+          transfer_phone: transfer.phone,
+          transfer_atendente_nome: transfer.atendenteNome,
+          lead_name: row.contact_name,
+          company_name: row.company_display_name,
+        }),
+      ],
+    );
+
     const dynamicVariables: Record<string, string> = {
       ...Object.fromEntries(
         Object.entries(row.variables ?? {}).map(([k, v]) => [k, String(v)]),
@@ -667,12 +794,18 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
       campaign_contact_id: row.id,
       call_purpose:
         row.campaign_campaign_kind === 'cobranca' ? 'cobranca' : 'followup',
-      agent_name: persona.name ?? 'Nina',
+      agent_name: spokenAgentName(persona),
       // Sem isso, {{lead_name}}/{{company_name}} nunca resolviam em ligação de
       // campanha (só no caminho de ligação avulsa, voice-el-outbound.service.ts)
       // — o agente falava o texto cru do prompt ("Posso falar com o(a) Lead?")
       // em vez do nome do contato.
-      lead_name: (row.contact_name ?? '').split(' ')[0] || '',
+      lead_name: leadFirstName(row.contact_name, {
+        config: persona.config,
+        cnpjCpf: row.variables?.cnpj_cpf,
+      }),
+      tempo_sem_comprar:
+        String(row.variables?.tempo_sem_comprar ?? '') ||
+        tempoSemComprar(row.variables?.ultimo_pedido_data),
       company_name: row.company_display_name ?? 'nossa empresa',
       voice_call_id: voiceCallId,
       // Destino da transfer_to_number (phone_dynamic_variable no agente) e como a IA o cita.
@@ -694,10 +827,14 @@ export class VoiceCampaignDispatchProcessor extends WorkerHost {
         ? { vendedor_nome: transfer.vendedorNome }
         : {}),
     };
-    const outcomesBlock = await this.buildOutcomesPromptBlock(
-      row.account_id,
-      row.campaign_campaign_kind ?? 'sdr',
-    );
+    const ownDesfechos = personaDesfechos(persona.config);
+    const outcomesBlock =
+      ownDesfechos.length > 0
+        ? buildDesfechosPromptBlock(ownDesfechos)
+        : await this.buildOutcomesPromptBlock(
+            row.account_id,
+            row.campaign_campaign_kind ?? 'sdr',
+          );
     const systemPrompt = `${buildFollowupSystemPrompt(persona.system_prompt, departamento)}${outcomesBlock}`;
 
     const el = await callElevenLabsOutbound({

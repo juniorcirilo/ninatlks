@@ -59,6 +59,11 @@ export type CampaignRow = {
   /** Intervalo desta campanha; null = herda o padrão da conta. */
   min_minutes_between_attempts: number | null;
   max_attempts_per_day: number | null;
+  /** Só preenchido para campaign_kind='cobranca' — soma do que foi
+   * confirmado manualmente em /cobrancas ("Confirmar pagamento"). */
+  valor_recuperado: number | null;
+  /** Minutos de ligação somados desta campanha (proxy de custo). */
+  total_call_duration_sec: number;
 };
 
 export async function fetchCampaigns(accountId: string): Promise<CampaignRow[]> {
@@ -78,6 +83,26 @@ export const MAX_ATTEMPTS_OPTIONS = [1, 2, 3, 5, 10, 25, 50, 100, 1000] as const
 
 export async function fetchCampaign(accountId: string, id: string): Promise<CampaignDetail> {
   return apiClient.get<CampaignDetail>(`/accounts/${accountId}/campaigns/${id}`);
+}
+
+export type CampaignScriptPreview = {
+  first_message: string;
+  system_prompt_preview: string;
+  dynamic_variables: Record<string, string>;
+  missing_variables: string[];
+  sample_contact_name: string | null;
+  note: string;
+};
+
+/** Pré-visualização de roteiro (sem discar, sem custo) — ver
+ * CampaignsService.previewScript no backend. */
+export async function fetchCampaignScriptPreview(
+  accountId: string,
+  id: string,
+): Promise<CampaignScriptPreview> {
+  return apiClient.get<CampaignScriptPreview>(
+    `/accounts/${accountId}/campaigns/${id}/preview-script`,
+  );
 }
 
 export type CampaignContactRow = {
@@ -372,6 +397,9 @@ export type CampaignsAggregate = {
   ringing: number;
   in_progress: number;
   by_kind: Record<string, { total: number; connected: number; campaigns: number }>;
+  /** Soma de `valor_recuperado` só das campanhas de cobrança (demais vêm null). */
+  valor_recuperado_total: number;
+  total_call_minutes: number;
 };
 
 export function aggregateCampaigns(rows: CampaignRow[]): CampaignsAggregate {
@@ -388,6 +416,8 @@ export function aggregateCampaigns(rows: CampaignRow[]): CampaignsAggregate {
     ringing: 0,
     in_progress: 0,
     by_kind: {},
+    valor_recuperado_total: 0,
+    total_call_minutes: 0,
   };
   for (const r of rows) {
     if (r.status === "running") agg.running += 1;
@@ -400,6 +430,8 @@ export function aggregateCampaigns(rows: CampaignRow[]): CampaignsAggregate {
     agg.queued += r.queued_count ?? 0;
     agg.ringing += r.ringing_count ?? 0;
     agg.in_progress += r.in_progress_count ?? 0;
+    agg.valor_recuperado_total += r.valor_recuperado ?? 0;
+    agg.total_call_minutes += (r.total_call_duration_sec ?? 0) / 60;
     const k = r.campaign_kind ?? "custom";
     const cur = agg.by_kind[k] ?? { total: 0, connected: 0, campaigns: 0 };
     cur.total += r.total_contacts;

@@ -56,6 +56,29 @@ const AGENT_NAME = "Larissa";
 /** Aceita a grafia "Larrisa" (nome atual da persona) e "Larissa". */
 const isLarissa = (name?: string | null) => /^larr?iss?a\b/i.test((name ?? "").trim());
 
+interface AgentContactsConfig {
+  title: string;
+  agentName: string;
+  matchesAgent: (name?: string | null) => boolean;
+  /** Chave das preferências da tabela (colunas, busca, filtros). */
+  prefsKey: string;
+  /** "Limpar" apaga contatos de vez; a função de servidor é específica da Larissa. */
+  allowTruncate: boolean;
+  /**
+   * Mostra só quem está hoje na lista operacional do agente ('agent:<id>'),
+   * deixando de fora quem ele importou no passado e já saiu da lista.
+   */
+  onlyListMembers?: boolean;
+}
+
+const LARISSA: AgentContactsConfig = {
+  title: "Novos clientes",
+  agentName: AGENT_NAME,
+  matchesAgent: isLarissa,
+  prefsKey: "novos_clientes",
+  allowTruncate: true,
+};
+
 const COLUMNS = [
   { key: "client_id", label: "Client ID" },
   { key: "telefone", label: "Telefone" },
@@ -79,10 +102,21 @@ export const Route = createFileRoute("/_authenticated/novos-clientes")({
 });
 
 export function NovosClientesPage() {
+  return <AgentContactsPage {...LARISSA} />;
+}
+
+export function AgentContactsPage({
+  title,
+  agentName,
+  matchesAgent,
+  prefsKey,
+  allowTruncate,
+  onlyListMembers = false,
+}: AgentContactsConfig) {
   const { accountId } = useAccount();
   const navigate = useNavigate();
   const fnTruncate = useServerFn(truncateAgentContacts);
-  const { prefs, update } = useTablePrefs("novos_clientes", DEFAULT_COLUMNS);
+  const { prefs, update } = useTablePrefs(prefsKey, DEFAULT_COLUMNS);
 
   const [rows, setRows] = useState<CentralContact[]>([]);
   const [loading, setLoading] = useState(true);
@@ -111,9 +145,13 @@ export function NovosClientesPage() {
   const fromAgent = useMemo(
     () =>
       rows.filter(
-        (r) => isLarissa(r.source_agent_name),
+        // `agent_names` vem das listas 'agent:<id>' em que o contato está hoje;
+        // também cobre o contato que outro agente sincronizou depois.
+        (r) =>
+          (r.agent_names ?? []).some(matchesAgent) ||
+          (!onlyListMembers && matchesAgent(r.source_agent_name)),
       ),
-    [rows],
+    [rows, matchesAgent, onlyListMembers],
   );
 
   // O id da persona é o que sincroniza/trunca de verdade — vem do próprio
@@ -168,12 +206,10 @@ export function NovosClientesPage() {
     setSyncing(true);
     try {
       const sources = await fetchAgentSources(accountId);
-      const source = sources.find(
-        (s) => isLarissa(s.agent_name),
-      );
+      const source = sources.find((s) => matchesAgent(s.agent_name));
       if (!source) {
         toast.error(
-          `Nenhuma fonte de dados configurada para ${AGENT_NAME} em Configurações > Webhooks > Fontes de Dados.`,
+          `Nenhuma fonte de dados configurada para ${agentName} em Configurações > Webhooks > Fontes de Dados.`,
         );
         return;
       }
@@ -220,14 +256,18 @@ export function NovosClientesPage() {
     <div className="w-full">
       <PageHeader
         eyebrow="SDR"
-        title="Novos clientes"
-        description={`Contatos importados pelo agente ${AGENT_NAME} — ${fromAgent.length} no total.`}
+        title={title}
+        description={
+          onlyListMembers
+            ? `Contatos na lista atual do agente ${agentName} — ${fromAgent.length} no total.`
+            : `Contatos importados pelo agente ${agentName} — ${fromAgent.length} no total.`
+        }
       />
 
       <AlertDialog open={confirmTruncate} onOpenChange={setConfirmTruncate}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Apagar todos os contatos de {AGENT_NAME}?</AlertDialogTitle>
+            <AlertDialogTitle>Apagar todos os contatos de {agentName}?</AlertDialogTitle>
             <AlertDialogDescription>
               Remove todos os contatos importados por este agente, junto com conversas, ligações e
               títulos/orçamentos vinculados a eles. Não dá pra desfazer.
@@ -251,7 +291,11 @@ export function NovosClientesPage() {
 
       <div className="px-6 py-6">
         <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <StatCard label="Contatos importados" value={String(fromAgent.length)} icon={UserPlus} />
+          <StatCard
+            label={onlyListMembers ? "Contatos na lista" : "Contatos importados"}
+            value={String(fromAgent.length)}
+            icon={UserPlus}
+          />
         </div>
 
         <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -285,16 +329,18 @@ export function NovosClientesPage() {
             <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
             Sincronizar
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="gap-1.5 text-destructive hover:text-destructive"
-            disabled={fromAgent.length === 0}
-            onClick={() => setConfirmTruncate(true)}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Limpar
-          </Button>
+          {allowTruncate && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5 text-destructive hover:text-destructive"
+              disabled={fromAgent.length === 0}
+              onClick={() => setConfirmTruncate(true)}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Limpar
+            </Button>
+          )}
         </div>
 
         {filtered.length === 0 ? (
@@ -303,7 +349,9 @@ export function NovosClientesPage() {
             title="Nenhum contato encontrado"
             description={
               fromAgent.length === 0
-                ? `Ainda não há contatos importados pelo agente ${AGENT_NAME}.`
+                ? onlyListMembers
+                  ? `A lista do agente ${agentName} está vazia.`
+                  : `Ainda não há contatos importados pelo agente ${agentName}.`
                 : "Ajuste a busca ou os filtros para ver mais resultados."
             }
           />

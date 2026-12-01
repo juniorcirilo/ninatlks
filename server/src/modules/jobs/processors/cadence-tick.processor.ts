@@ -13,6 +13,13 @@ import {
   createOutboundVoiceCallRow,
   finalizeOutboundVoiceCall,
 } from './el-outbound-cron.util';
+import { spokenAgentName } from '../../voice/persona-desfechos.util';
+
+interface CadenceStepVariant {
+  key: string;
+  message: string;
+  weight?: number;
+}
 
 interface CadenceDueItem {
   execution_id: string;
@@ -25,7 +32,20 @@ interface CadenceDueItem {
     offset_hours?: number;
     template_key?: string;
     message?: string;
+    variants?: CadenceStepVariant[];
   } | null;
+}
+
+/** Sorteio ponderado (weight padrão 1) — determinístico o suficiente pra uso
+ * em produção (A/B não precisa de aleatoriedade criptográfica). */
+function pickVariant(variants: CadenceStepVariant[]): CadenceStepVariant {
+  const total = variants.reduce((sum, v) => sum + (v.weight ?? 1), 0);
+  let r = Math.random() * total;
+  for (const v of variants) {
+    r -= v.weight ?? 1;
+    if (r <= 0) return v;
+  }
+  return variants[variants.length - 1];
 }
 
 const STALE_RUNNING_MINUTES = 20;
@@ -201,7 +221,7 @@ async function dispatchVoiceFollowup(
   const dynamicVariables: Record<string, string> = {
     call_purpose: 'followup',
     lead_name: leadName,
-    agent_name: persona.name ?? 'Nina',
+    agent_name: spokenAgentName(persona),
     voice_call_id: callId,
   };
   const firstMessage = `Oi ${leadName}, é a Nina. Estou retomando contato sobre nossa última conversa. Tem um minutinho?`;
@@ -240,7 +260,13 @@ async function dispatchWhatsappFollowup(
   waSend: WaSendService,
   it: CadenceDueItem,
 ): Promise<void> {
-  const template = (it.step_definition?.message ?? '').trim();
+  const variants = it.step_definition?.variants;
+  const chosenVariant =
+    variants && variants.length > 0 ? pickVariant(variants) : null;
+  const variantKey = chosenVariant?.key ?? null;
+  const template = (
+    chosenVariant?.message ?? it.step_definition?.message ?? ''
+  ).trim();
   if (!template) throw new Error('whatsapp step has no message');
 
   const [row] = await dataSource.query<
@@ -272,7 +298,20 @@ async function dispatchWhatsappFollowup(
   });
   if (!message.trim()) throw new Error('rendered whatsapp message is empty');
 
-  await waSend.sendText({ channelId, number: targetNumber, text: message });
+  try {
+    await waSend.sendText({ channelId, number: targetNumber, text: message });
+  } catch (err) {
+    if (variantKey) {
+      await logVariantOutcome(dataSource, it, variantKey, 'failed').catch(
+        () => {},
+      );
+    }
+    throw err;
+  }
+
+  if (variantKey) {
+    await logVariantOutcome(dataSource, it, variantKey, 'sent').catch(() => {});
+  }
 
   await dataSource.query(
     `SELECT public.cadence_whatsapp_record_message($1, $2, $3, $4, $5)`,
@@ -282,6 +321,30 @@ async function dispatchWhatsappFollowup(
       resolved.contact_id,
       message,
       it.execution_id,
+    ],
+  );
+}
+
+/** Registra 1 envio de variante A/B pra métrica por step/variante
+ * (cadence_variant_metrics, lido em /follow-ups). Best-effort: falha aqui
+ * nunca pode derrubar o envio real da mensagem. */
+async function logVariantOutcome(
+  dataSource: DataSource,
+  it: CadenceDueItem,
+  variantKey: string,
+  outcome: 'sent' | 'failed',
+): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO public.cadence_step_variant_log
+       (account_id, cadence_id, execution_id, step_index, variant_key, outcome)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      it.account_id,
+      it.cadence_id,
+      it.execution_id,
+      it.current_step,
+      variantKey,
+      outcome,
     ],
   );
 }

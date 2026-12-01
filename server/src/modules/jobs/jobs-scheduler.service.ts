@@ -17,6 +17,8 @@ export class JobsSchedulerService implements OnModuleInit {
     @InjectQueue('media-cleanup') private readonly mediaCleanupQueue: Queue,
     @InjectQueue('rate-limit-alert')
     private readonly rateLimitAlertQueue: Queue,
+    @InjectQueue('campaign-health-alert')
+    private readonly campaignHealthAlertQueue: Queue,
     @InjectQueue('meeting-reminder-tick')
     private readonly meetingReminderQueue: Queue,
     @InjectQueue('meeting-noshow-tick')
@@ -40,6 +42,11 @@ export class JobsSchedulerService implements OnModuleInit {
     await this.rateLimitAlertQueue.upsertJobScheduler(
       'rate-limit-alert-10min',
       { pattern: '*/10 * * * *' },
+      { name: 'tick' },
+    );
+    await this.campaignHealthAlertQueue.upsertJobScheduler(
+      'campaign-health-alert-15min',
+      { pattern: '*/15 * * * *' },
       { name: 'tick' },
     );
     await this.meetingReminderQueue.upsertJobScheduler(
@@ -75,7 +82,7 @@ export class JobsSchedulerService implements OnModuleInit {
       { name: 'tick' },
     );
     this.logger.log(
-      'Repeatable jobs scheduled: media-cleanup, rate-limit-alert, meeting-reminder-tick, meeting-noshow-tick, cadence-tick, voice-campaign-dispatch, voice-call-finalize-pending, agent-source-poll',
+      'Repeatable jobs scheduled: media-cleanup, rate-limit-alert, campaign-health-alert, meeting-reminder-tick, meeting-noshow-tick, cadence-tick, voice-campaign-dispatch, voice-call-finalize-pending, agent-source-poll',
     );
   }
 }

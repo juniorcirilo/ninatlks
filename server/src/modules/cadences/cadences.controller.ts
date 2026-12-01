@@ -44,4 +44,9 @@ export class CadencesController {
     const executionId = await this.service.enroll(id, dto.contactId);
     return { executionId };
   }
+
+  @Get(':id/variant-metrics')
+  variantMetrics(@Param('accountId') accountId: string, @Param('id') id: string) {
+    return this.service.variantMetrics(accountId, id);
+  }
 }

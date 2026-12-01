@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { lovableChatCompletion } from './lovable-ai.util';
 import type { CallDisposition } from './campaign-disposition.util';
+import { detectOptOutPhrase } from '../../common/opt-out.util';
 
 const DEFAULT_SDR_CATEGORIES = [
   'scheduled',
@@ -128,6 +129,18 @@ interface Briefing {
   fit: string | null;
   objections: string[];
   next_action: string | null;
+  /** Data (YYYY-MM-DD) em que o cliente prometeu pagar, se a transcrição
+   * trouxer uma data específica — usado para pausar a cadência de cobrança
+   * até lá em vez de continuar ligando no dia seguinte. */
+  promised_payment_date: string | null;
+}
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidIsoDate(value: string): boolean {
+  if (!DATE_RE.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
 }
 
 interface Classification {
@@ -164,7 +177,13 @@ function clamp(n: number, min: number, max: number): number {
 }
 
 function emptyBriefing(): Briefing {
-  return { dor: null, fit: null, objections: [], next_action: null };
+  return {
+    dor: null,
+    fit: null,
+    objections: [],
+    next_action: null,
+    promised_payment_date: null,
+  };
 }
 
 /**
@@ -264,6 +283,47 @@ export class CallClassificationService {
         error: 'could not resolve or create contact',
         status: 500,
       };
+    }
+
+    // Opt-out dito em ligação ("não me ligue mais") não tinha caminho até
+    // dnc_list — só o STOP de SMS tinha (ver tg_sms_optout_to_dnc). Checagem
+    // best-effort pela transcrição, mesma lista de frases do WhatsApp.
+    if (detectOptOutPhrase(transcriptText) || detectOptOutPhrase(summary)) {
+      await this.dataSource
+        .query(
+          `SELECT public.webhook_apply_reply_side_effects($1, $2, $3, true, 'voice_opt_out', $4)`,
+          [
+            call.account_id,
+            contactId,
+            call.to_number,
+            (transcriptText || summary || '').slice(0, 140),
+          ],
+        )
+        .catch((err: Error) =>
+          this.logger.warn(
+            `falha ao aplicar opt-out de voz (call=${call.id}): ${err.message}`,
+          ),
+        );
+    }
+
+    // Promessa de pagamento com data: pausa a cobrança deste cliente até lá
+    // em vez de continuar ligando no dia seguinte (registra no título mais
+    // atrasado e empurra dispatch_after das próximas tentativas).
+    if (campaignKind === 'cobranca' && classification.briefing.promised_payment_date) {
+      await this.dataSource
+        .query(
+          `SELECT public.cobranca_titulo_register_promise($1, $2, $3::date)`,
+          [
+            call.account_id,
+            contactId,
+            classification.briefing.promised_payment_date,
+          ],
+        )
+        .catch((err: Error) =>
+          this.logger.warn(
+            `falha ao registrar promessa de pagamento (call=${call.id}): ${err.message}`,
+          ),
+        );
     }
 
     const stageInfo =
@@ -699,7 +759,8 @@ Responda EXATAMENTE neste formato:
     "dor": "<dor/motivo, ou null>",
     "fit": "<por que dá ou não dá fit, ou null>",
     "objections": ["<objeção 1>"],
-    "next_action": "<recomendação, ou null>"
+    "next_action": "<recomendação, ou null>",
+    "promised_payment_date": "<YYYY-MM-DD se o cliente prometeu pagar em uma data específica, senão null>"
   }
 }`;
 
@@ -832,6 +893,11 @@ Responda EXATAMENTE neste formato:
           .filter((x): x is string => typeof x === 'string')
           .slice(0, 8)
       : [];
+    const promisedDate =
+      typeof obj.promised_payment_date === 'string' &&
+      isValidIsoDate(obj.promised_payment_date)
+        ? obj.promised_payment_date
+        : null;
     return {
       dor: typeof obj.dor === 'string' ? obj.dor.slice(0, 400) : null,
       fit: typeof obj.fit === 'string' ? obj.fit.slice(0, 400) : null,
@@ -840,6 +906,7 @@ Responda EXATAMENTE neste formato:
         typeof obj.next_action === 'string'
           ? obj.next_action.slice(0, 400)
           : null,
+      promised_payment_date: promisedDate,
     };
   }
 
