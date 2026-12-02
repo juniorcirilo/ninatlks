@@ -1,3 +1,4 @@
+import { diasSemComprar } from '../contacts/agent-overview.util';
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import {
@@ -1394,9 +1395,10 @@ export class AgentToolsService {
   ): Promise<void> {
     try {
       const accountRows = await this.dataSource.query<
-        { account_id: string }[]
-      >(`SELECT account_id FROM voice_calls WHERE id = $1 LIMIT 1`, [call.id]);
+        { account_id: string; to_number: string | null }[]
+      >(`SELECT account_id, to_number FROM voice_calls WHERE id = $1 LIMIT 1`, [call.id]);
       const accountId = accountRows[0]?.account_id;
+      const clientPhone = accountRows[0]?.to_number ?? null;
       if (!accountId) return;
 
       const channelRows = await this.dataSource.query<{ id: string }[]>(
@@ -1430,6 +1432,26 @@ export class AgentToolsService {
         `Motivo: ${humanizeReason(reason)}.`,
       ];
       if (resumo) lines.push(`Resumo da conversa: ${resumo}`);
+      if (clientPhone) lines.push(`Telefone do cliente: ${clientPhone}`);
+      const dias = diasSemComprar(vars);
+      if (dias != null && dias >= 30) lines.push(`Sem comprar há: ${dias} dias`);
+      const ultimoProduto = str(vars.ultimo_produto);
+      if (ultimoProduto) lines.push(`Último produto: ${ultimoProduto}`);
+      const orc = str(vars.numero_orcamento);
+      if (orc) {
+        const valor = Number(vars.valor_total);
+        lines.push(
+          `Orçamento em aberto: nº ${orc}` +
+            (Number.isFinite(valor) && valor > 0
+              ? ` — ${valor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`
+              : '') +
+            (str(vars.status_orcamento) ? ` (${str(vars.status_orcamento)})` : ''),
+        );
+      }
+      const atraso = Number(vars.dias_em_atraso);
+      if (Number.isFinite(atraso) && atraso > 0) {
+        lines.push(`Título em atraso há ${atraso} dias`);
+      }
 
       await this.waSend.sendText({
         channelId,
