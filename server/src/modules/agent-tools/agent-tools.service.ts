@@ -1458,6 +1458,24 @@ export class AgentToolsService {
         number: transferPhone,
         text: lines.join('\n'),
       });
+
+      // vCard do cliente logo após o texto: o vendedor toca e já abre a conversa
+      // no WhatsApp. Falha aqui não invalida o aviso que já foi enviado.
+      if (clientPhone && clientPhone.replace(/\D/g, '').length >= 10) {
+        try {
+          await this.waSend.sendContact({
+            channelId,
+            number: transferPhone,
+            name: companyName ? `${leadName} (${companyName})` : leadName,
+            phone: clientPhone,
+            org: companyName ?? undefined,
+          });
+        } catch (err) {
+          this.logger.warn(
+            `vCard do cliente não enviado call=${call.id}: ${(err as Error).message}`,
+          );
+        }
+      }
     } catch (err) {
       this.logger.warn(
         `aviso de transferência morna falhou call=${call.id}: ${(err as Error).message}`,
