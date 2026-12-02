@@ -55,7 +55,13 @@ const TRANSFER_REASON_LABEL: Record<string, string> = {
   reclamacao: 'reclamação',
   negociacao_complexa: 'negociação que precisa de alçada',
   wrong_number: 'número errado',
+  obra_ativa_identificada: 'cliente com obra ativa — quer falar de orçamento',
 };
+
+/** Motivo sem rótulo cadastrado: "obra_ativa_identificada" → "obra ativa identificada". */
+function humanizeReason(reason: string): string {
+  return TRANSFER_REASON_LABEL[reason] ?? reason.replace(/_/g, ' ');
+}
 
 function formatPtBr(d: Date): string {
   return new Intl.DateTimeFormat('pt-BR', {
@@ -1398,7 +1404,14 @@ export class AgentToolsService {
         [accountId],
       );
       const channelId = channelRows[0]?.id;
-      if (!channelId) return;
+      if (!channelId) {
+        // Antes era um return mudo: com o WhatsApp desconectado o vendedor
+        // atendia a ligação sem nenhum aviso e ninguém ficava sabendo.
+        this.logger.warn(
+          `aviso de transferência NÃO enviado call=${call.id}: nenhum canal WhatsApp conectado`,
+        );
+        return;
+      }
 
       const leadName = (call.metadata?.lead_name as string | null) || 'cliente sem nome';
       const companyName = call.metadata?.company_name as string | null;
@@ -1408,7 +1421,7 @@ export class AgentToolsService {
 
       const lines = [
         `Transferência de ${kindLabel} chegando agora: ${leadName}${companyName ? ` (${companyName})` : ''}.`,
-        `Motivo: ${TRANSFER_REASON_LABEL[reason] ?? reason}.`,
+        `Motivo: ${humanizeReason(reason)}.`,
       ];
 
       await this.waSend.sendText({
