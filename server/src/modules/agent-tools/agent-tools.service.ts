@@ -1321,7 +1321,7 @@ export class AgentToolsService {
     });
 
     if (transferTarget) {
-      void this.sendWarmTransferNotice(call, transferTarget, escalationReason, resumo);
+      void this.sendWarmTransferNotice(call, transferTarget, escalationReason, resumo, targetName);
     }
 
     // O LLM recebe o nome do destino, nunca o telefone para ler em voz alta nem
@@ -1379,6 +1379,56 @@ export class AgentToolsService {
   }
 
   /**
+   * Deixa na conversa do lead (aba Mensagens) uma nota interna com o que foi
+   * enviado ao vendedor — sem ela, quem está na aplicação não vê o aviso.
+   * Nota privada: não vai ao cliente e não aparece na linha do tempo.
+   */
+  private async recordTransferNote(
+    call: { id: string; metadata: Record<string, unknown> | null },
+    args: { text: string; vcardSent: boolean; targetName: string | null; targetPhone: string; },
+  ): Promise<void> {
+    try {
+      const campaignContactId = call.metadata?.campaign_contact_id;
+      if (campaignContactId == null) return;
+      const rows = await this.dataSource.query<
+        { account_id: string; inbox_id: string; conversation_id: string }[]
+      >(
+        `SELECT cv.account_id, cv.inbox_id, cv.id AS conversation_id
+           FROM public.voice_campaign_contacts vcc
+           JOIN public.conversations cv ON cv.contact_id = vcc.contact_id
+          WHERE vcc.id = $1
+          ORDER BY cv.last_activity_at DESC NULLS LAST
+          LIMIT 1`,
+        [campaignContactId],
+      );
+      const conv = rows[0];
+      if (!conv) return;
+      await this.dataSource.query(
+        `INSERT INTO public.messages
+           (account_id, inbox_id, conversation_id, content, message_type, sender_type,
+            content_type, content_attributes, private, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 2, 'System', 0, $5::jsonb, true, now(), now())`,
+        [
+          conv.account_id,
+          conv.inbox_id,
+          conv.conversation_id,
+          args.text,
+          JSON.stringify({
+            kind: 'transfer_notice',
+            target_name: args.targetName,
+            target_phone: args.targetPhone,
+            vcard_sent: args.vcardSent,
+          }),
+        ],
+      );
+    } catch (err) {
+      this.logger.warn(
+        `nota da transferência não gravada call=${call.id}: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /**
    * Transferência morna: como o transfer_to_number do agente é 'blind'
    * (conference derruba a ligação — ver comentário em
    * elevenlabs-agent.service.ts), o jeito seguro de dar contexto ao humano
@@ -1392,6 +1442,7 @@ export class AgentToolsService {
     transferPhone: string,
     reason: string,
     resumo: string | null = null,
+    targetName: string | null = null,
   ): Promise<void> {
     try {
       const accountRows = await this.dataSource.query<
@@ -1459,6 +1510,7 @@ export class AgentToolsService {
         text: lines.join('\n'),
       });
 
+      let vcardSent = false;
       // vCard do cliente logo após o texto: o vendedor toca e já abre a conversa
       // no WhatsApp. Falha aqui não invalida o aviso que já foi enviado.
       if (clientPhone && clientPhone.replace(/\D/g, '').length >= 10) {
@@ -1470,12 +1522,19 @@ export class AgentToolsService {
             phone: clientPhone,
             org: companyName ?? undefined,
           });
+          vcardSent = true;
         } catch (err) {
           this.logger.warn(
             `vCard do cliente não enviado call=${call.id}: ${(err as Error).message}`,
           );
         }
       }
+      await this.recordTransferNote(call, {
+        text: lines.join('\n'),
+        vcardSent,
+        targetName,
+        targetPhone: transferPhone,
+      });
     } catch (err) {
       this.logger.warn(
         `aviso de transferência morna falhou call=${call.id}: ${(err as Error).message}`,

@@ -182,6 +182,22 @@ export function MessageBubble({
   const canDelete =
     !!onDelete && isOutbound && !isBot && !isDeleted && message.delivery_status !== "error";
 
+  if (a.kind === "transfer_notice") {
+    const t = a as { target_name?: string; target_phone?: string; vcard_sent?: boolean };
+    return (
+      <div id={`msg-${message.id}`} className="flex justify-center py-1">
+        <div className="max-w-[80%] rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-100">
+          <div className="mb-1 font-semibold">
+            Aviso enviado ao vendedor{t.target_name ? ` ${t.target_name}` : ""}
+            {t.target_phone ? ` (${t.target_phone})` : ""} — nota interna, o cliente não vê
+          </div>
+          <div className="whitespace-pre-wrap">{message.content}</div>
+          {t.vcard_sent && <div className="mt-1 opacity-80">+ contato do cliente (vCard) enviado</div>}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       id={`msg-${message.id}`}
