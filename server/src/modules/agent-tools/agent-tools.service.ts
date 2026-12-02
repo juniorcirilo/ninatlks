@@ -1288,15 +1288,17 @@ export class AgentToolsService {
     }
 
     const escalationReason = dto.motivo ?? 'solicitou_humano';
+    const resumo = dto.resumo?.replace(/\s+/g, ' ').trim().slice(0, 800) || null;
 
     await this.dataSource.query(
       `UPDATE voice_calls
        SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
          'transfer_target', $2::text,
-         'escalation_reason', $3::text
+         'escalation_reason', $3::text,
+         'transfer_resumo', $4::text
        )
        WHERE id = $1`,
-      [call.id, transferTarget, escalationReason],
+      [call.id, transferTarget, escalationReason, resumo],
     );
 
     const redirect = call.metadata?.transfer_redirect as TransferRedirectMeta | undefined;
@@ -1318,7 +1320,7 @@ export class AgentToolsService {
     });
 
     if (transferTarget) {
-      void this.sendWarmTransferNotice(call, transferTarget, escalationReason);
+      void this.sendWarmTransferNotice(call, transferTarget, escalationReason, resumo);
     }
 
     // O LLM recebe o nome do destino, nunca o telefone para ler em voz alta nem
@@ -1388,6 +1390,7 @@ export class AgentToolsService {
     call: { id: string; metadata: Record<string, unknown> | null },
     transferPhone: string,
     reason: string,
+    resumo: string | null = null,
   ): Promise<void> {
     try {
       const accountRows = await this.dataSource.query<
@@ -1414,7 +1417,10 @@ export class AgentToolsService {
       }
 
       const leadName = (call.metadata?.lead_name as string | null) || 'cliente sem nome';
-      const companyName = call.metadata?.company_name as string | null;
+      const vars = (call.metadata?.variables ?? {}) as Record<string, unknown>;
+      const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+      const companyName =
+        str(vars.nome_fantasia) ?? str(vars.razao_social) ?? str(call.metadata?.company_name);
       const campaignKind = call.metadata?.campaign_kind as string | null;
       const kindLabel =
         TRANSFER_KIND_LABEL[campaignKind ?? ''] ?? 'ligação';
@@ -1423,6 +1429,7 @@ export class AgentToolsService {
         `Transferência de ${kindLabel} chegando agora: ${leadName}${companyName ? ` (${companyName})` : ''}.`,
         `Motivo: ${humanizeReason(reason)}.`,
       ];
+      if (resumo) lines.push(`Resumo da conversa: ${resumo}`);
 
       await this.waSend.sendText({
         channelId,

@@ -668,6 +668,11 @@ export class ElevenLabsAgentService {
                         description:
                           "Motivo da transferência (ex.: 'solicitou_humano', 'reclamacao', 'negociacao_complexa', 'wrong_number').",
                       },
+                      resumo: {
+                        type: 'string',
+                        description:
+                          'Resumo curto (1 a 3 frases, até 400 caracteres) do que o cliente disse nesta ligação, para o atendente que vai assumir: o que ele procura (material/produto), prazo, detalhes da obra e qualquer objeção. Só fatos ditos pelo cliente; não invente. Não repita o nome do cliente.',
+                      },
                     },
                   },
                 },

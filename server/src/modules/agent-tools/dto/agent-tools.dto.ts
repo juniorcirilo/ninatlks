@@ -5,6 +5,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  MaxLength,
   Max,
   Min,
 } from 'class-validator';
@@ -190,6 +191,12 @@ export class RegistrarTransferenciaDto {
   @IsOptional()
   @IsString()
   motivo?: string;
+
+  /** Resumo curto do que o lead disse na ligação; vai no aviso ao atendente. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(800)
+  resumo?: string;
 }
 
 export class ScheduleMeetingDto {
