@@ -182,6 +182,17 @@ export function MessageBubble({
   const canDelete =
     !!onDelete && isOutbound && !isBot && !isDeleted && message.delivery_status !== "error";
 
+  if (a.kind === "ai_output_blocked") {
+    return (
+      <div id={`msg-${message.id}`} className="flex justify-center py-1">
+        <div className="max-w-[80%] rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-xs text-red-900 dark:text-red-100">
+          <div className="mb-1 font-semibold">Resposta da IA bloqueada — nota interna, o cliente não vê</div>
+          <div className="whitespace-pre-wrap">{message.content}</div>
+        </div>
+      </div>
+    );
+  }
+
   if (a.kind === "transfer_notice") {
     const t = a as { target_name?: string; target_phone?: string; vcard_sent?: boolean };
     return (

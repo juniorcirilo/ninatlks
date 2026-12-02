@@ -1,6 +1,10 @@
 import { extractTarget } from '../whatsapp/jid.util';
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import {
+  looksEnglish as looksEnglishText,
+  unsafeAiOutput,
+} from './ai-output-guard.util';
 import { WaSendService } from '../whatsapp/wa-send.service';
 import {
   callChatCompletion,
@@ -352,6 +356,17 @@ export class PersonaAutoReplyService {
     reply = stripReasoning(reply.replace(RESIDUAL_PLACEHOLDER_RE, '')).trim();
     if (!reply) return;
 
+    // Trava de saída: nunca manda ao cliente texto interno/erro/JSON. Bloqueia
+    // antes de gravar e antes de enviar, e passa a conversa para um humano.
+    const trigger = triggerText;
+    const blocked = unsafeAiOutput(reply, {
+      allowEnglish: agent.reply_language === 'en' || looksEnglishText(trigger),
+    });
+    if (blocked) {
+      await this.blockUnsafeReply(ctx, args.conversationId, blocked, reply);
+      return;
+    }
+
     const messageId = await this.insertReply(ctx, args.conversationId, reply);
     if (!messageId) return;
 
@@ -369,6 +384,45 @@ export class PersonaAutoReplyService {
     } catch (err) {
       this.logger.warn(
         `whatsapp send failed for conversation=${args.conversationId}: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * Resposta da IA barrada pela trava de saída: registra o erro, desliga o
+   * piloto automático da conversa (volta para "Humano") e deixa uma nota
+   * interna para o operador assumir. O cliente não recebe nada.
+   */
+  private async blockUnsafeReply(
+    ctx: AutoReplyContext,
+    conversationId: string,
+    reason: string,
+    reply: string,
+  ): Promise<void> {
+    this.logger.error(
+      `resposta da IA BLOQUEADA (${reason}) conversation=${conversationId}: ${reply.slice(0, 200).replace(/\s+/g, ' ')}`,
+    );
+    try {
+      await this.dataSource.query(
+        `UPDATE public.conversations SET ai_autopilot_enabled = false, updated_at = now() WHERE id = $1`,
+        [conversationId],
+      );
+      await this.dataSource.query(
+        `INSERT INTO public.messages
+           (account_id, inbox_id, conversation_id, content, message_type, sender_type,
+            content_type, content_attributes, private, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 2, 'System', 0, $5::jsonb, true, now(), now())`,
+        [
+          ctx.account_id,
+          ctx.inbox_id,
+          conversationId,
+          `A resposta automática da IA foi bloqueada (${reason}) e NÃO foi enviada ao cliente. A conversa foi passada para atendimento humano: responda o cliente manualmente.`,
+          JSON.stringify({ kind: 'ai_output_blocked', reason }),
+        ],
+      );
+    } catch (err) {
+      this.logger.error(
+        `falha ao passar conversa ${conversationId} para humano após bloqueio: ${(err as Error).message}`,
       );
     }
   }
